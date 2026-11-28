@@ -285,9 +285,14 @@ async function startGeneration() {
         }
 
         if (!response.ok) {
+            const statusMessage = response.status === 429
+                ? 'The generator is busy or this client reached its request limit. Please try again later.'
+                : response.status === 413
+                    ? 'The request is too large. Please shorten the website URL or request data.'
+                    : 'Generation failed. Check the URL and that Ollama is running locally.';
             let message = (payload && payload.error)
                 ? payload.error
-                : 'Generation failed. Check the URL and that Ollama is running locally.';
+                : statusMessage;
             const rejected = payload && payload.details && payload.details.rejected_reasons;
             if (rejected && Object.keys(rejected).length) {
                 const reasons = Object.entries(rejected)

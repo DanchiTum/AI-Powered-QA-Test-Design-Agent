@@ -75,17 +75,146 @@ The UI automatically uses Hybrid generation and the Standard depth default. Dire
 
 6. Open <http://127.0.0.1:5000>.
 
+## Oracle Cloud deployment (Ubuntu 24.04 ARM64)
+
+Use an OCI Ampere VM with 2 OCPU and 12 GB RAM. In the VCN security list or network security group, allow inbound SSH only from your administration IP and allow public web traffic only on ports 80/443. Do not expose ports 5000, 8000, or 11434.
+
+Install the application and system packages:
+
+```bash
+sudo apt update
+sudo apt install -y git nginx python3-venv python3-pip
+sudo adduser --system --group --home /opt/qa-agent qa-agent
+sudo -u qa-agent git clone https://github.com/DanchiTum/AI-Powered-QA-Test-Design-Agent.git /opt/qa-agent
+sudo -u qa-agent python3 -m venv /opt/qa-agent/.venv
+sudo -u qa-agent /opt/qa-agent/.venv/bin/pip install --upgrade pip
+sudo -u qa-agent /opt/qa-agent/.venv/bin/pip install -r /opt/qa-agent/requirements.txt
+```
+
+Install Ollama on the VM, bind its service to loopback, and download the local model:
+
+```bash
+curl -fsSL https://ollama.com/install.sh | sh
+sudo systemctl edit ollama
+```
+
+Add this systemd override:
+
+```ini
+[Service]
+Environment="OLLAMA_HOST=127.0.0.1:11434"
+```
+
+Then activate it and fetch the model:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart ollama
+ollama pull qwen3:4b
+```
+
+Create the application environment file and keep it readable only by the service account:
+
+```bash
+sudo install -d -o root -g qa-agent -m 0750 /etc/qa-agent
+sudo cp /opt/qa-agent/.env.example /etc/qa-agent/qa-agent.env
+sudo chown root:qa-agent /etc/qa-agent/qa-agent.env
+sudo chmod 0640 /etc/qa-agent/qa-agent.env
+sudoedit /etc/qa-agent/qa-agent.env
+```
+
+Create `/etc/systemd/system/qa-agent.service`:
+
+```ini
+[Unit]
+Description=AI-Powered QA Test Design Agent
+After=network-online.target ollama.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qa-agent
+Group=qa-agent
+WorkingDirectory=/opt/qa-agent
+EnvironmentFile=/etc/qa-agent/qa-agent.env
+ExecStart=/opt/qa-agent/.venv/bin/gunicorn --bind 127.0.0.1:8000 --workers 1 --threads 2 --timeout 240 app:app
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/qa-agent
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Start the service:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now qa-agent
+sudo systemctl status qa-agent
+```
+
+Configure Nginx for your domain and TLS certificate (for example, certificates provisioned with Certbot). The critical proxy setting is to **replace**, not append to, the incoming forwarded-for header. This lets the app trust only its loopback Nginx peer and prevents clients from choosing their own rate-limit identity:
+
+```nginx
+server {
+    listen 80;
+    server_name qa.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name qa.example.com;
+
+    ssl_certificate /etc/letsencrypt/live/qa.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/qa.example.com/privkey.pem;
+    client_max_body_size 16k;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 250s;
+    }
+}
+```
+
+Enable the site, check the configuration, and reload Nginx:
+
+```bash
+sudoedit /etc/nginx/sites-available/qa-agent
+sudo ln -s /etc/nginx/sites-available/qa-agent /etc/nginx/sites-enabled/qa-agent
+sudo nginx -t
+sudo systemctl enable --now nginx
+sudo systemctl reload nginx
+```
+
+`TRUSTED_PROXY_IPS` must contain only the immediate proxy addresses that connect to Gunicorn. The example trusts loopback because Nginx and Gunicorn are on this VM; keep Nginx bound to the local upstream and overwrite `X-Forwarded-For` as shown. If another load balancer is placed in front, configure its exact trusted network at the proxy layer and avoid accepting client-supplied forwarding chains. The in-memory rate limiter is per process, so retain one Gunicorn worker; the two worker threads share the concurrency lock and rate state.
+
 ## Environment configuration
 
-`.env.example` contains local defaults. `.env` is ignored by Git and must not be committed.
+`.env.example` contains local defaults. In production, copy it to the systemd environment file as described above; `.env` is ignored by Git and must not be committed.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `OLLAMA_URL` | `http://localhost:11434` | Ollama endpoint used by the Flask process |
+| `OLLAMA_URL` | `http://127.0.0.1:11434` | Local Ollama endpoint; only localhost and loopback addresses are accepted |
 | `OLLAMA_MODEL` | `qwen3:4b` | Local model name |
 | `OLLAMA_TIMEOUT` | `180` | Per-request timeout in seconds |
 | `OLLAMA_GENERATION_DEADLINE` | `120` | Overall generation deadline in seconds |
 | `OLLAMA_NUM_PREDICT` | `512` | Requested output-token limit; the service clamps it to 256–768 |
+| `MAX_REQUEST_BODY_BYTES` | `16384` | Maximum Flask request body size; cannot be configured above 16 KiB |
+| `GENERATION_RATE_LIMIT` | `3` | Generation requests allowed per client per rate-limit window |
+| `GENERATION_RATE_WINDOW_SECONDS` | `600` | Rate-limit window length in seconds |
+| `TRUSTED_PROXY_IPS` | `127.0.0.1/32,::1/128` | Immediate reverse proxies whose single `X-Forwarded-For` address may be trusted |
 
 Generated tests may require `QA_USERNAME`, `QA_PASSWORD`, or `QA_EMAIL`. Set these in the shell where pytest will run them, not in the website URL or source code. Do not use real production credentials.
 
@@ -151,3 +280,4 @@ The public interface and the fully functional local application are not equivale
 - **Target access:** generation requires the Flask host to reach the target website. Generated tests also require a working browser installation and an authorized, reachable target.
 - **Public hosting:** the current repository has no checked-in Render manifest, and a public host does not inherit the user's local Ollama installation.
 - **Network safety:** website fetches are checked against unsafe/private destinations and redirects, including NAT64-related cases. Website HTML and AI output are untrusted; generated Python is never executed by the Flask service.
+- **Production limits:** generation is serialized and returns HTTP 429 when busy. The default per-client limit is three requests per ten minutes. For multiple app processes or VM replicas, replace the in-memory limiter with shared storage before scaling beyond the documented one-worker deployment.

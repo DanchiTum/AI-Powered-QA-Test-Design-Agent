@@ -1,11 +1,15 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from tests.conftest import SAMPLE_HTML
 from website_analyzer import (
     WebsiteAnalyzerError,
+    _PinnedIPAdapter,
     _assert_public_host,
+    _assert_safe_url,
+    _resolve_public_host,
     analyze_website,
     parse_html,
 )
@@ -110,6 +114,57 @@ def test_dns_rebinding_to_loopback_is_blocked():
 
 
 @pytest.mark.parametrize(
+    "url",
+    [
+        "http://2130706433/",
+        "http://0177.0.0.1/",
+        "http://0x7f000001/",
+    ],
+)
+def test_alternative_ipv4_notations_are_checked_after_resolution(url):
+    loopback = [(None, None, None, None, ("127.0.0.1", 80))]
+    with patch("website_analyzer.socket.getaddrinfo", return_value=loopback):
+        with pytest.raises(WebsiteAnalyzerError) as exc:
+            _assert_safe_url(url)
+    assert exc.value.code == "unsafe_url"
+
+
+def test_dns_rebinding_cannot_change_the_pinned_transport_destination():
+    public = [(None, None, None, None, ("93.184.216.34", 443))]
+    changed = [(None, None, None, None, ("127.0.0.1", 443))]
+    with patch(
+        "website_analyzer.socket.getaddrinfo",
+        side_effect=[public, changed],
+    ) as resolver:
+        addresses = _resolve_public_host("public.example")
+        adapter = _PinnedIPAdapter("https", "public.example", 443, addresses[0])
+        request = requests.Request("GET", "https://public.example/path").prepare()
+        pool = adapter.get_connection_with_tls_context(request, True)
+        connection = pool._new_conn()
+        with patch(
+            "website_analyzer.create_connection",
+            return_value=MagicMock(),
+        ) as connect:
+            connection._new_conn()
+
+    assert resolver.call_count == 1
+    assert connect.call_args.args[0] == ("93.184.216.34", 443)
+    assert connection.host == "public.example"
+    pool.close()
+
+
+def test_pinned_adapter_rejects_environment_proxy():
+    adapter = _PinnedIPAdapter("https", "public.example", 443, "93.184.216.34")
+    request = requests.Request("GET", "https://public.example/").prepare()
+    with pytest.raises(requests.exceptions.InvalidProxyURL):
+        adapter.get_connection_with_tls_context(
+            request,
+            True,
+            proxies={"https": "http://127.0.0.1:8080"},
+        )
+
+
+@pytest.mark.parametrize(
     "address",
     [
         "64:ff9b::2347:b14f",
@@ -134,6 +189,9 @@ def test_public_nat64_and_ipv4_mapped_addresses_are_allowed(address):
         "64:ff9b::e000:1",
         "64:ff9b::f000:1",
         "::ffff:0a00:1",
+        "2002:a00:1::",
+        "2002:7f00:1::",
+        "2001:0:4136:e378:8000:0:80ff:fffe",
     ],
 )
 def test_nat64_and_mapped_addresses_with_non_public_destinations_are_blocked(address):
@@ -154,7 +212,10 @@ def test_redirect_to_private_host_is_blocked():
     redirect.close = MagicMock()
 
     with patch("website_analyzer.socket.getaddrinfo", return_value=public_ip):
-        with patch("website_analyzer.requests.Session.get", return_value=redirect):
+        with patch(
+            "website_analyzer.requests.Session.get", return_value=redirect
+        ) as get:
             with pytest.raises(WebsiteAnalyzerError) as exc:
                 analyze_website("https://example.com")
             assert exc.value.code == "unsafe_url"
+            get.assert_called_once()

@@ -1,10 +1,32 @@
+import ipaddress
 import json
+import threading
 from unittest.mock import patch
 
 import requests
+import pytest
 
+import app as app_module
+from ai_service import AIServiceError
 from tests.conftest import SAMPLE_HTML
 from website_analyzer import parse_html
+
+
+def _mock_successful_generation(monkeypatch):
+    monkeypatch.setattr("app.analyze_website", lambda url: {"url": url, "title": "Sample"})
+    monkeypatch.setattr(
+        "app.generate_tests",
+        lambda *args, **kwargs: {
+            "tests": [],
+            "code": "",
+            "filename": "generated_tests.py",
+            "model": "qwen3:4b",
+            "duration_seconds": 0,
+            "generation_source": "rule_based_fallback",
+            "generation_mode": "hybrid",
+            "summary": {},
+        },
+    )
 
 
 def test_index_route(client):
@@ -38,6 +60,217 @@ def test_generate_rejects_ssrf_localhost(client):
     )
     assert response.status_code == 400
     assert response.get_json()["code"] == "unsafe_url"
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        ({"url": 42, "test_types": ["functional"]}, "invalid_url"),
+        ({"url": "https://example.com", "test_types": ["functional", 1]}, "invalid_test_types"),
+        (
+            {"url": "https://example.com", "test_types": ["functional"], "generation_mode": []},
+            "invalid_generation_mode",
+        ),
+        (
+            {"url": "https://example.com", "test_types": ["functional"], "depth": "unbounded"},
+            "invalid_depth",
+        ),
+        (
+            {"url": "https://example.com", "test_types": ["functional"], "unexpected": True},
+            "invalid_request",
+        ),
+        (
+            {
+                "url": "https://example.com",
+                "test_types": ["functional"],
+                "requirements": {"test_requirements": ["not", "text"]},
+            },
+            "invalid_requirements",
+        ),
+    ],
+)
+def test_generate_rejects_invalid_request_parameters(client, body, code):
+    response = client.post("/api/generate", json=body)
+    assert response.status_code == 400
+    assert response.get_json()["code"] == code
+
+
+def test_generate_rejects_oversized_and_non_json_requests(client):
+    oversized = client.post(
+        "/api/generate",
+        data=b"x" * (16 * 1024 + 1),
+        content_type="application/json",
+    )
+    assert oversized.status_code == 413
+    assert oversized.get_json()["code"] == "request_too_large"
+
+    non_json = client.post("/api/generate", data="url=https://example.com")
+    assert non_json.status_code == 400
+    assert non_json.get_json()["code"] == "invalid_json"
+
+
+def test_generate_rejects_long_urls_and_query_parameters(client):
+    too_long = client.post(
+        "/api/generate",
+        json={"url": "https://example.com/" + "a" * 2048, "test_types": ["functional"]},
+    )
+    assert too_long.status_code == 400
+    assert too_long.get_json()["code"] == "invalid_url"
+
+    query = client.post(
+        "/api/generate?mode=ai_only",
+        json={"url": "https://example.com", "test_types": ["functional"]},
+    )
+    assert query.status_code == 400
+    assert query.get_json()["code"] == "invalid_request"
+
+
+def test_generation_rate_limit_is_per_client(client, monkeypatch):
+    _mock_successful_generation(monkeypatch)
+    app_module.app.config["GENERATION_RATE_LIMIT"] = 3
+
+    responses = [
+        client.post(
+            "/api/generate",
+            json={"url": "https://example.com", "test_types": ["functional"]},
+        )
+        for _ in range(3)
+    ]
+    limited = client.post(
+        "/api/generate",
+        json={"url": "https://example.com", "test_types": ["functional"]},
+    )
+
+    assert [response.status_code for response in responses] == [200, 200, 200]
+    assert limited.status_code == 429
+    assert limited.get_json()["code"] == "rate_limited"
+
+
+def test_untrusted_forwarded_for_cannot_bypass_rate_limit(client, monkeypatch):
+    _mock_successful_generation(monkeypatch)
+    app_module.app.config["GENERATION_RATE_LIMIT"] = 1
+    app_module.app.config["TRUSTED_PROXY_NETWORKS"] = ()
+    payload = {"url": "https://example.com", "test_types": ["functional"]}
+
+    first = client.post(
+        "/api/generate", json=payload, headers={"X-Forwarded-For": "198.51.100.1"}
+    )
+    second = client.post(
+        "/api/generate", json=payload, headers={"X-Forwarded-For": "203.0.113.2"}
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+    assert second.get_json()["code"] == "rate_limited"
+
+
+def test_trusted_proxy_forwarded_ip_is_used_as_rate_limit_identity(client, monkeypatch):
+    _mock_successful_generation(monkeypatch)
+    app_module.app.config["GENERATION_RATE_LIMIT"] = 1
+    app_module.app.config["TRUSTED_PROXY_NETWORKS"] = (
+        ipaddress.ip_network("127.0.0.1/32"),
+    )
+    payload = {"url": "https://example.com", "test_types": ["functional"]}
+
+    first = client.post(
+        "/api/generate", json=payload, headers={"X-Forwarded-For": "198.51.100.1"}
+    )
+    second = client.post(
+        "/api/generate", json=payload, headers={"X-Forwarded-For": "203.0.113.2"}
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+
+def test_only_one_generation_runs_at_a_time_and_lock_is_released(client, monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    result_holder = []
+
+    def blocked_analysis(url):
+        entered.set()
+        assert release.wait(timeout=3)
+        return {"url": url, "title": "Sample"}
+
+    monkeypatch.setattr("app.analyze_website", blocked_analysis)
+    monkeypatch.setattr(
+        "app.generate_tests",
+        lambda *args, **kwargs: {
+            "tests": [],
+            "code": "",
+            "filename": "generated_tests.py",
+            "model": "qwen3:4b",
+            "duration_seconds": 0,
+            "generation_source": "rule_based_fallback",
+            "generation_mode": "hybrid",
+            "summary": {},
+        },
+    )
+    payload = {"url": "https://example.com", "test_types": ["functional"]}
+
+    def first_request():
+        with app_module.app.test_client() as thread_client:
+            result_holder.append(thread_client.post("/api/generate", json=payload))
+
+    worker = threading.Thread(target=first_request)
+    worker.start()
+    assert entered.wait(timeout=3)
+    busy = client.post("/api/generate", json=payload)
+    release.set()
+    worker.join(timeout=3)
+
+    assert busy.status_code == 429
+    assert busy.get_json()["code"] == "generator_busy"
+    assert not worker.is_alive()
+    assert result_holder[0].status_code == 200
+
+
+def test_generation_lock_is_released_after_unexpected_exception(client, monkeypatch):
+    _mock_successful_generation(monkeypatch)
+    monkeypatch.setattr("app.analyze_website", lambda _url: (_ for _ in ()).throw(RuntimeError()))
+    with pytest.raises(RuntimeError):
+        client.post(
+            "/api/generate",
+            json={"url": "https://example.com", "test_types": ["functional"]},
+        )
+
+    _mock_successful_generation(monkeypatch)
+    response = client.post(
+        "/api/generate",
+        json={"url": "https://example.com", "test_types": ["functional"]},
+    )
+    assert response.status_code == 200
+
+
+def test_generation_lock_is_released_after_ai_timeout(client, monkeypatch):
+    successful = {
+        "tests": [],
+        "code": "",
+        "filename": "generated_tests.py",
+        "model": "qwen3:4b",
+        "duration_seconds": 0,
+        "generation_source": "rule_based_fallback",
+        "generation_mode": "hybrid",
+        "summary": {},
+    }
+    monkeypatch.setattr("app.analyze_website", lambda url: {"url": url, "title": "Sample"})
+    results = iter([AIServiceError("Timed out.", "ai_timeout"), successful])
+
+    def generate_or_timeout(*_args, **_kwargs):
+        result = next(results)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr("app.generate_tests", generate_or_timeout)
+    payload = {"url": "https://example.com", "test_types": ["functional"]}
+
+    timed_out = client.post("/api/generate", json=payload)
+    recovered = client.post("/api/generate", json=payload)
+
+    assert timed_out.status_code == 504
+    assert recovered.status_code == 200
 
 
 def test_generate_succeeds_with_only_url_and_selected_test_types(client):
@@ -102,6 +335,7 @@ def test_generate_succeeds_with_only_url_and_selected_test_types(client):
     assert payload["code"].index("page.goto(TARGET_URL)") < payload["code"].index(
         "expect(page).to_have_title"
     )
+    assert post.call_args.kwargs["proxies"] == {"http": None, "https": None}
 
 
 def test_hybrid_reports_malformed_ai_json_and_uses_labeled_fallback(client):

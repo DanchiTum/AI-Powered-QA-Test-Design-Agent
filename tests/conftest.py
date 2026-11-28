@@ -1,11 +1,16 @@
 import pytest
 
+import app as app_module
 from app import app
 
 
 @pytest.fixture
 def client():
     app.config["TESTING"] = True
+    app.config["GENERATION_RATE_LIMIT"] = 3
+    app.config["GENERATION_RATE_WINDOW_SECONDS"] = 600
+    with app_module._rate_lock:
+        app_module._generation_requests.clear()
     with app.test_client() as test_client:
         yield test_client
 

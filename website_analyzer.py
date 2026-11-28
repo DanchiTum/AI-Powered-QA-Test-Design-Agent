@@ -8,9 +8,15 @@ from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
+from urllib3.util.connection import create_connection
 from bs4 import BeautifulSoup, Comment, Tag
 
 MAX_HTML_BYTES = 2 * 1024 * 1024
+MAX_URL_LENGTH = 2048
 MAX_REDIRECTS = 5
 REQUEST_TIMEOUT = 10
 MAX_LINKS = 25
@@ -42,6 +48,90 @@ class WebsiteAnalyzerError(Exception):
     def __init__(self, message: str, code: str = "analyze_error") -> None:
         super().__init__(message)
         self.code = code
+
+
+class _PinnedConnectionMixin:
+    def __init__(self, *args: Any, _pinned_ip: str, **kwargs: Any) -> None:
+        self._pinned_ip = _pinned_ip
+        super().__init__(*args, **kwargs)
+
+    def _new_conn(self) -> socket.socket:
+        try:
+            sock = create_connection(
+                (self._pinned_ip, self.port),
+                self.timeout,
+                source_address=self.source_address,
+                socket_options=self.socket_options,
+            )
+        except socket.gaierror as exc:
+            raise NameResolutionError(self.host, self, exc) from exc
+        except socket.timeout as exc:
+            raise ConnectTimeoutError(
+                self,
+                f"Connection to {self.host} timed out. (connect timeout={self.timeout})",
+            ) from exc
+        except OSError as exc:
+            raise NewConnectionError(
+                self, f"Failed to establish a connection: {exc}"
+            ) from exc
+        return sock
+
+
+class _PinnedHTTPConnection(_PinnedConnectionMixin, HTTPConnection):
+    pass
+
+
+class _PinnedHTTPSConnection(_PinnedConnectionMixin, HTTPSConnection):
+    pass
+
+
+class _PinnedHTTPConnectionPool(HTTPConnectionPool):
+    ConnectionCls = _PinnedHTTPConnection
+
+
+class _PinnedHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _PinnedHTTPSConnection
+
+
+class _PinnedIPAdapter(HTTPAdapter):
+    def __init__(self, scheme: str, host: str, port: int, pinned_ip: str) -> None:
+        super().__init__(max_retries=0)
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+        self.pinned_ip = pinned_ip
+        self._pinned_pool = None
+
+    def get_connection_with_tls_context(
+        self, request, verify, proxies=None, cert=None
+    ):
+        from requests.utils import select_proxy
+
+        if select_proxy(request.url, proxies):
+            raise requests.exceptions.InvalidProxyURL(
+                "Proxies are not allowed for website analysis."
+            )
+        parsed = urlparse(request.url)
+        if parsed.scheme != self.scheme or parsed.hostname != self.host:
+            raise requests.exceptions.InvalidURL("Pinned connection host mismatch.")
+        pool_cls = (
+            _PinnedHTTPSConnectionPool
+            if self.scheme == "https"
+            else _PinnedHTTPConnectionPool
+        )
+        self._pinned_pool = pool_cls(
+            host=self.host,
+            port=self.port,
+            maxsize=1,
+            block=True,
+            _pinned_ip=self.pinned_ip,
+        )
+        return self._pinned_pool
+
+    def close(self) -> None:
+        if self._pinned_pool is not None:
+            self._pinned_pool.close()
+        super().close()
 
 
 def analyze_website(url: str) -> dict[str, Any]:
@@ -118,8 +208,6 @@ def catalog_by_id(analysis: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def fetch_public_html(url: str) -> tuple[str, str]:
     current = _normalize_url(url)
-    session = requests.Session()
-    session.trust_env = False
     headers = {
         "User-Agent": "QA-Test-Design-Agent/1.0 (+local-dev)",
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
@@ -128,65 +216,78 @@ def fetch_public_html(url: str) -> tuple[str, str]:
     last_error = "Website is unavailable."
     for _ in range(MAX_REDIRECTS + 1):
         _assert_safe_url(current)
+        parsed = urlparse(current)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        addresses = _resolve_public_host(host)
+        session = requests.Session()
+        session.trust_env = False
+        session.mount(
+            f"{parsed.scheme}://",
+            _PinnedIPAdapter(parsed.scheme, host, port, addresses[0]),
+        )
         try:
-            response = session.get(
-                current,
-                headers=headers,
-                timeout=REQUEST_TIMEOUT,
-                allow_redirects=False,
-                stream=True,
-            )
-        except requests.Timeout as exc:
-            raise WebsiteAnalyzerError(
-                "Timed out while fetching the website.",
-                "website_timeout",
-            ) from exc
-        except requests.RequestException as exc:
-            raise WebsiteAnalyzerError(
-                "Website is unavailable.",
-                "website_unavailable",
-            ) from exc
-
-        if 300 <= response.status_code < 400:
-            location = response.headers.get("Location")
-            response.close()
-            if not location:
-                raise WebsiteAnalyzerError(
-                    "Website returned a redirect without a Location header.",
-                    "website_unavailable",
-                )
-            current = urljoin(current, location)
-            continue
-
-        if response.status_code >= 400:
-            response.close()
-            raise WebsiteAnalyzerError(
-                f"Website returned HTTP {response.status_code}.",
-                "website_unavailable",
-            )
-
-        content_type = (response.headers.get("Content-Type") or "").lower()
-        if content_type and "html" not in content_type and "xml" not in content_type:
-            response.close()
-            raise WebsiteAnalyzerError(
-                "The URL did not return HTML.",
-                "website_unavailable",
-            )
-
-        length = response.headers.get("Content-Length")
-        if length:
             try:
-                if int(length) > MAX_HTML_BYTES:
-                    response.close()
+                response = session.get(
+                    current,
+                    headers=headers,
+                    timeout=REQUEST_TIMEOUT,
+                    allow_redirects=False,
+                    stream=True,
+                )
+            except requests.Timeout as exc:
+                raise WebsiteAnalyzerError(
+                    "Timed out while fetching the website.",
+                    "website_timeout",
+                ) from exc
+            except requests.RequestException as exc:
+                raise WebsiteAnalyzerError(
+                    "Website is unavailable.",
+                    "website_unavailable",
+                ) from exc
+
+            if 300 <= response.status_code < 400:
+                location = response.headers.get("Location")
+                response.close()
+                if not location:
                     raise WebsiteAnalyzerError(
-                        "Website response is too large.",
+                        "Website returned a redirect without a Location header.",
                         "website_unavailable",
                     )
-            except ValueError:
-                pass
+                current = urljoin(current, location)
+                continue
 
-        html = _read_limited(response)
-        return html, current
+            if response.status_code >= 400:
+                response.close()
+                raise WebsiteAnalyzerError(
+                    f"Website returned HTTP {response.status_code}.",
+                    "website_unavailable",
+                )
+
+            content_type = (response.headers.get("Content-Type") or "").lower()
+            if content_type and "html" not in content_type and "xml" not in content_type:
+                response.close()
+                raise WebsiteAnalyzerError(
+                    "The URL did not return HTML.",
+                    "website_unavailable",
+                )
+
+            length = response.headers.get("Content-Length")
+            if length:
+                try:
+                    if int(length) > MAX_HTML_BYTES:
+                        response.close()
+                        raise WebsiteAnalyzerError(
+                            "Website response is too large.",
+                            "website_unavailable",
+                        )
+                except ValueError:
+                    pass
+
+            html = _read_limited(response)
+            return html, current
+        finally:
+            session.close()
 
     raise WebsiteAnalyzerError(last_error, "unsafe_redirect")
 
@@ -216,6 +317,8 @@ def _normalize_url(url: str) -> str:
     if not url or not isinstance(url, str):
         raise WebsiteAnalyzerError("A website URL is required.", "invalid_url")
     raw = url.strip()
+    if len(raw) > MAX_URL_LENGTH or any(ord(char) < 32 for char in raw):
+        raise WebsiteAnalyzerError("The website URL is invalid or too long.", "invalid_url")
     parsed = urlparse(raw)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise WebsiteAnalyzerError(
@@ -227,19 +330,31 @@ def _normalize_url(url: str) -> str:
             "URLs with credentials are not allowed.",
             "unsafe_url",
         )
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise WebsiteAnalyzerError("Enter a valid http or https URL.", "invalid_url") from exc
     return urlunparse(
         (parsed.scheme.lower(), parsed.netloc, parsed.path or "/", parsed.params, parsed.query, "")
     )
 
 
 def _assert_safe_url(url: str) -> None:
+    if len(url) > MAX_URL_LENGTH or any(ord(char) < 32 for char in url):
+        raise WebsiteAnalyzerError("The website URL is invalid or too long.", "invalid_url")
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise WebsiteAnalyzerError("Only http and https URLs are allowed.", "unsafe_url")
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise WebsiteAnalyzerError("Enter a valid http or https URL.", "invalid_url") from exc
     if parsed.username or parsed.password:
         raise WebsiteAnalyzerError("URLs with credentials are not allowed.", "unsafe_url")
 
     host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if "%" in host:
+        raise WebsiteAnalyzerError("That host is not allowed.", "unsafe_url")
     if not host:
         raise WebsiteAnalyzerError("Enter a valid http or https URL.", "invalid_url")
     if host in BLOCKED_HOSTS or any(host.endswith(suffix) for suffix in BLOCKED_HOST_SUFFIXES):
@@ -252,6 +367,10 @@ def _assert_safe_url(url: str) -> None:
 
 
 def _assert_public_host(host: str) -> None:
+    _resolve_public_host(host)
+
+
+def _resolve_public_host(host: str) -> list[str]:
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
@@ -260,7 +379,7 @@ def _assert_public_host(host: str) -> None:
     if literal is not None:
         if _is_blocked_ip(literal):
             raise WebsiteAnalyzerError("That address is not allowed.", "unsafe_url")
-        return
+        return [str(literal)]
 
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
@@ -276,14 +395,28 @@ def _assert_public_host(host: str) -> None:
             "website_unavailable",
         )
 
+    addresses = []
     for info in infos:
         ip_str = info[4][0]
-        ip = ipaddress.ip_address(ip_str)
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError as exc:
+            raise WebsiteAnalyzerError(
+                "The website hostname resolved to an invalid address.",
+                "unsafe_url",
+            ) from exc
         if _is_blocked_ip(ip):
             raise WebsiteAnalyzerError(
                 "That host resolves to a private or reserved address.",
                 "unsafe_url",
             )
+        addresses.append(str(ip))
+    if not addresses:
+        raise WebsiteAnalyzerError(
+            "Could not resolve the website hostname.",
+            "website_unavailable",
+        )
+    return list(dict.fromkeys(addresses))
 
 
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -293,6 +426,11 @@ def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         elif ip in WELL_KNOWN_NAT64_PREFIX:
             embedded_ipv4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
             return _is_blocked_ip(embedded_ipv4)
+        elif ip.sixtofour is not None:
+            return _is_blocked_ip(ip.sixtofour)
+        elif ip.teredo is not None:
+            server, client = ip.teredo
+            return _is_blocked_ip(server) or _is_blocked_ip(client)
     return (
         ip.is_private
         or ip.is_loopback

@@ -764,6 +764,26 @@ def test_login_form_keeps_client_side_field_checks_without_authentication_claims
     )
 
 
+def test_ollama_health_check_refuses_non_local_endpoints():
+    with patch("ai_service.requests.get") as get:
+        status = ai_service.check_ollama(ollama_url="http://169.254.169.254:11434")
+
+    assert status["ollama"] is False
+    assert status["model_available"] is False
+    get.assert_not_called()
+
+
+def test_ollama_health_check_bypasses_environment_proxies():
+    with patch("ai_service.requests.get") as get:
+        get.return_value.json.return_value = {"models": [{"name": "qwen3:4b"}]}
+        status = ai_service.check_ollama(ollama_url="http://127.0.0.1:11434")
+        assert status["model_available"] is True
+        assert get.call_args.kwargs["proxies"] == {
+            "http": None,
+            "https": None,
+        }
+
+
 def test_ai_only_never_falls_back_and_rule_based_only_never_calls_ollama():
     analysis = parse_html(
         '<label><input id="choice" type="checkbox"> Choice</label>',

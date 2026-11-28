@@ -1,6 +1,7 @@
 Flask==3.0.3
 gunicorn; sys_platform != "win32"
-requests
+requests>=2.32.3,<3
+urllib3>=2.2,<3
 beautifulsoup4
 python-dotenv
 pytest

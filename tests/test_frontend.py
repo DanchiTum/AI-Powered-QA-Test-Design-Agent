@@ -210,3 +210,34 @@ def test_results_show_test_count_and_real_failures_but_hide_origins_and_diagnost
         )
         assert "incomplete" in page.locator("#generation-warning").text_content()
         browser.close()
+
+
+def test_generation_displays_rate_limit_errors_without_changing_the_ui():
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(
+            """
+            <input id="website-url" value="https://example.com">
+            <input id="test-functional" type="checkbox" checked>
+            <input id="test-negative" type="checkbox">
+            <button id="generate-btn"></button>
+            <span id="generate-btn-label"></span>
+            <i id="generate-btn-icon"></i>
+            <div id="agent-status" class="hidden"></div>
+            <span id="agent-status-text"></span>
+            <div id="agent-idle-copy"></div>
+            <div id="agent-error" class="hidden"></div>
+            <div id="results-section"></div>
+            """
+        )
+        page.add_script_tag(path=str(ROOT / "static" / "js" / "script.js"))
+        message = page.evaluate(
+            """async () => {
+                window.fetch = async () => new Response('', {status: 429});
+                await startGeneration();
+                return document.getElementById('agent-error').textContent;
+            }"""
+        )
+        assert "busy or this client reached its request limit" in message
+        browser.close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import ipaddress
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ import requests
 
 from website_analyzer import catalog_by_id
 
-DEFAULT_OLLAMA_URL = "http://localhost:11434"
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen3:4b"
 DEFAULT_TIMEOUT = 180
 DEFAULT_GENERATION_DEADLINE = 120
@@ -191,6 +192,32 @@ class AIServiceError(Exception):
         super().__init__(message)
         self.code = code
         self.details = details or {}
+
+
+def _require_local_ollama_url(url: str) -> str:
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        local_address = ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        local_address = hostname == "localhost"
+    try:
+        parsed.port
+    except ValueError:
+        local_address = False
+    if (
+        parsed.scheme != "http"
+        or not local_address
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise AIServiceError(
+            "OLLAMA_URL must point to a local Ollama service on localhost.",
+            "ollama_unavailable",
+        )
+    return url.rstrip("/")
 
 
 def normalize_depth(depth: str | None) -> str:
@@ -611,7 +638,15 @@ def check_ollama(
         "model_available": False,
     }
     try:
-        response = requests.get(f"{ollama_url}/api/tags", timeout=timeout)
+        ollama_url = _require_local_ollama_url(ollama_url)
+    except AIServiceError:
+        return result
+    try:
+        response = requests.get(
+            f"{ollama_url}/api/tags",
+            timeout=timeout,
+            proxies={"http": None, "https": None},
+        )
         response.raise_for_status()
         payload = response.json()
     except requests.RequestException:
@@ -2402,6 +2437,7 @@ def _chat(
     repair: bool = False,
     test_requirements: str = "",
 ) -> dict[str, Any]:
+    ollama_url = _require_local_ollama_url(ollama_url)
     compact = _compact_evidence(analysis)
     covered_summary = [
         {
@@ -2515,6 +2551,7 @@ def _chat(
             f"{ollama_url}/api/chat",
             json=payload,
             timeout=timeout,
+            proxies={"http": None, "https": None},
         )
     except requests.Timeout as exc:
         elapsed = round(time.monotonic() - request_started, 2)
