@@ -1,0 +1,39 @@
+# Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local environment files and credentials
+.env
+.env.*
+!.env.example
+
+# Local IDE configuration
+.playwright-mcp/
+.idea/
+.vscode/
+.vs/
+.fleet/
+*.code-workspace
+
+# Generated tests and local test reports
+generated_tests*.py
+test-results/
+playwright-report/
+pytest-report*.html
+test-report*.html
+report.html
+junit*.xml
+coverage.xml
+.coverage
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db

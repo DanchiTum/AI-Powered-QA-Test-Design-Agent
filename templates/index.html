@@ -76,11 +76,10 @@
                     <div class="field-group">
                         <div class="field-label-row">
                             <label>Test Types</label>
-                            <span id="selection-count" class="selection-hint">0 selected</span>
                         </div>
                         <div class="test-type-cards test-type-cards-2" id="test-type-cards">
                             <label class="type-card" data-type="functional">
-                                <input type="checkbox" id="test-functional" value="functional" onchange="updateSelectionCount()">
+                                <input type="checkbox" id="test-functional" value="functional" onchange="updateGenerateButtonState()">
                                 <div class="type-card-inner">
                                     <div class="type-check"><i class="fa-solid fa-check"></i></div>
                                     <div class="type-info">
@@ -90,7 +89,7 @@
                                 </div>
                             </label>
                             <label class="type-card" data-type="negative">
-                                <input type="checkbox" id="test-negative" value="negative" onchange="updateSelectionCount()">
+                                <input type="checkbox" id="test-negative" value="negative" onchange="updateGenerateButtonState()">
                                 <div class="type-card-inner">
                                     <div class="type-check"><i class="fa-solid fa-check"></i></div>
                                     <div class="type-info">
@@ -100,16 +99,14 @@
                                 </div>
                             </label>
                         </div>
-                        <div id="combined-hint" class="combined-hint hidden">
-                            <i class="fa-solid fa-layer-group"></i>
-                            Both types selected — combined suite
-                        </div>
                     </div>
 
                     <button class="btn-generate" id="generate-btn" onclick="startGeneration()" disabled>
                         <span id="generate-btn-label">Generate Automation Tests</span>
                         <i class="fa-solid fa-arrow-right" id="generate-btn-icon"></i>
                     </button>
+
+                    <div id="agent-error" class="agent-error hidden" role="alert"></div>
 
                     <div id="agent-status" class="agent-status hidden" aria-live="polite">
                         <span class="status-dot"></span>
@@ -136,7 +133,12 @@
                     <span class="meta-label">Test Types</span>
                     <span class="meta-value badges" id="meta-types"></span>
                 </div>
+                <div class="meta-item">
+                    <span class="meta-label">Generated Tests</span>
+                    <span class="meta-value" id="meta-test-count">0</span>
+                </div>
             </div>
+            <p class="agent-error hidden" id="generation-warning" role="status"></p>
 
             <div class="code-editor" id="code-editor">
                 <div class="editor-toolbar">
@@ -150,8 +152,7 @@
                 </div>
                 <div class="editor-body" id="editor-body">
                     <div class="code-empty" id="code-empty">Generated automation code will appear here.</div>
-                    <div class="line-numbers hidden" id="line-numbers"></div>
-                    <pre class="code-content hidden"><code id="editor-code"></code></pre>
+                    <div class="qa-code-viewer hidden" id="code-viewer" aria-label="Generated Python source"></div>
                 </div>
             </div>
 

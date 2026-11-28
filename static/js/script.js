@@ -1,5 +1,6 @@
 let targetUrl = '';
 let generatedSuiteCode = '';
+let generatedFilename = 'generated_tests.py';
 let currentTestCases = [];
 let prefersReducedMotion = false;
 
@@ -29,25 +30,11 @@ function closeMenu() {
     document.getElementById('hamburger').classList.remove('open');
 }
 
-function updateSelectionCount() {
+function updateGenerateButtonState() {
     const functional = document.getElementById('test-functional').checked;
     const negative = document.getElementById('test-negative').checked;
-    const countSpan = document.getElementById('selection-count');
     const genBtn = document.getElementById('generate-btn');
-    const combinedHint = document.getElementById('combined-hint');
-
-    let count = 0;
-    if (functional) count++;
-    if (negative) count++;
-
-    countSpan.textContent = count === 0
-        ? '0 selected'
-        : (count === 1 ? '1 test type selected' : '2 test types selected');
-
-    genBtn.disabled = count === 0;
-    if (combinedHint) {
-        combinedHint.classList.toggle('hidden', !(functional && negative));
-    }
+    genBtn.disabled = !(functional || negative);
 }
 
 function hostnameFromUrl(url) {
@@ -71,34 +58,45 @@ function setBusy(isBusy) {
         label.textContent = 'Generating…';
         icon.className = 'fa-solid fa-circle-notch spinner';
         status.classList.remove('hidden');
-        statusText.textContent = 'Processing your request…';
+        statusText.textContent = 'Analyzing the website and generating tests…';
         if (idle) idle.classList.add('hidden');
+        setAgentError('');
     } else {
         label.textContent = 'Generate Automation Tests';
         icon.className = 'fa-solid fa-arrow-right';
         status.classList.add('hidden');
         if (idle) idle.classList.remove('hidden');
-        updateSelectionCount();
+        updateGenerateButtonState();
     }
 }
 
 function showEmptyCodeState() {
     generatedSuiteCode = '';
     document.getElementById('code-empty').classList.remove('hidden');
-    document.getElementById('line-numbers').classList.add('hidden');
-    document.querySelector('#editor-body .code-content').classList.add('hidden');
-    document.getElementById('editor-code').textContent = '';
-    document.getElementById('line-numbers').textContent = '';
+    const viewer = document.getElementById('code-viewer');
+    viewer.classList.add('hidden');
+    viewer.replaceChildren();
     document.getElementById('copy-btn').disabled = true;
     document.getElementById('download-btn').disabled = true;
 }
 
+function setAgentError(message) {
+    const el = document.getElementById('agent-error');
+    if (!el) return;
+    if (!message) {
+        el.textContent = '';
+        el.classList.add('hidden');
+        return;
+    }
+    el.textContent = message;
+    el.classList.remove('hidden');
+}
+
 function showCode(code, filename) {
     generatedSuiteCode = code || '';
+    generatedFilename = filename || 'generated_tests.py';
     const empty = document.getElementById('code-empty');
-    const linesEl = document.getElementById('line-numbers');
-    const codeWrap = document.querySelector('#editor-body .code-content');
-    const codeEl = document.getElementById('editor-code');
+    const viewer = document.getElementById('code-viewer');
 
     if (!generatedSuiteCode) {
         showEmptyCodeState();
@@ -106,18 +104,36 @@ function showCode(code, filename) {
     }
 
     empty.classList.add('hidden');
-    linesEl.classList.remove('hidden');
-    codeWrap.classList.remove('hidden');
-    codeEl.textContent = generatedSuiteCode;
+    viewer.classList.remove('hidden');
+    viewer.replaceChildren();
+    generatedSuiteCode.split('\n').forEach((sourceLine, index) => {
+        const row = document.createElement('div');
+        row.className = 'qa-code-row';
 
-    const lineCount = generatedSuiteCode.split('\n').length;
-    linesEl.textContent = Array.from({ length: lineCount }, (_, i) => i + 1).join('\n');
+        const number = document.createElement('span');
+        number.className = 'qa-code-number';
+        number.textContent = String(index + 1);
+
+        const text = document.createElement('span');
+        text.className = 'qa-code-text';
+        text.textContent = sourceLine;
+
+        row.append(number, text);
+        viewer.appendChild(row);
+    });
 
     document.getElementById('copy-btn').disabled = false;
     document.getElementById('download-btn').disabled = false;
 
     const tabs = document.getElementById('file-tabs');
-    tabs.innerHTML = `<span class="file-tab active"><i class="fa-brands fa-python"></i> ${filename || 'generated_tests.py'}</span>`;
+    tabs.replaceChildren();
+    const tab = document.createElement('span');
+    tab.className = 'file-tab active';
+    const icon = document.createElement('i');
+    icon.className = 'fa-brands fa-python';
+    tab.appendChild(icon);
+    tab.appendChild(document.createTextNode(' ' + (filename || 'generated_tests.py')));
+    tabs.appendChild(tab);
 }
 
 function renderTests(tests) {
@@ -137,7 +153,6 @@ function renderTests(tests) {
         const typeBadge = type === 'negative'
             ? '<span class="badge negative">NEGATIVE</span>'
             : '<span class="badge functional">FUNCTIONAL</span>';
-
         const steps = Array.isArray(tc.steps)
             ? `<ol>${tc.steps.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ol>`
             : '';
@@ -150,7 +165,7 @@ function renderTests(tests) {
             <div class="tc-title">${escapeHtml(tc.title || 'Untitled test')}</div>
             ${tc.description ? `<div class="tc-section"><h4>Description</h4><p>${escapeHtml(tc.description)}</p></div>` : ''}
             ${steps ? `<div class="tc-section"><h4>Steps</h4>${steps}</div>` : ''}
-            ${tc.expected ? `<div class="tc-section"><h4>Expected</h4><p>${escapeHtml(tc.expected)}</p></div>` : ''}
+            ${tc.expected || tc.expected_result ? `<div class="tc-section"><h4>Expected</h4><p>${escapeHtml(tc.expected || tc.expected_result)}</p></div>` : ''}
         `;
         grid.appendChild(card);
     });
@@ -173,6 +188,10 @@ function showResultsShell(functional, negative) {
     if (functional) badges.push('<span class="pill functional">Functional</span>');
     if (negative) badges.push('<span class="pill negative">Negative</span>');
     typesEl.innerHTML = badges.join('') || '—';
+    document.getElementById('meta-test-count').textContent = '0';
+    const warning = document.getElementById('generation-warning');
+    warning.textContent = '';
+    warning.className = 'agent-error hidden';
 
     showEmptyCodeState();
     renderTests([]);
@@ -202,7 +221,27 @@ function applyGenerationResult(payload) {
         showEmptyCodeState();
     }
 
-    renderTests(payload.tests || []);
+    const tests = Array.isArray(payload.tests) ? payload.tests : [];
+    renderTests(tests);
+    document.getElementById('meta-test-count').textContent = String(tests.length);
+
+    const summary = payload.summary || {};
+    const ollamaError = summary.ollama_error;
+    const notice = document.getElementById('generation-warning');
+    if (notice) {
+        notice.textContent = '';
+        notice.className = 'agent-error hidden';
+        if (payload.generation_source === 'rule_based_fallback') {
+            notice.textContent = ollamaError
+                ? `Ollama failed; rule-based fallback was used. ${ollamaError}`
+                : 'No usable AI scenarios were returned; rule-based fallback was used.';
+        } else if (ollamaError) {
+            notice.textContent = `Ollama reported an error; results may be incomplete. ${ollamaError}`;
+        } else if (summary.response_truncated) {
+            notice.textContent = 'The Ollama response was truncated; generated results may be incomplete.';
+        }
+        if (notice.textContent) notice.classList.remove('hidden');
+    }
 }
 
 async function startGeneration() {
@@ -220,14 +259,56 @@ async function startGeneration() {
     document.getElementById('results-section').classList.add('hidden');
     setBusy(true);
 
+    const testTypes = [];
+    if (wantsFunctional) testTypes.push('functional');
+    if (wantsNegative) testTypes.push('negative');
+
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(), 210000);
+
     try {
-        // No generation API in this project yet — show request context only.
-        // When a backend endpoint exists, call it here and pass the response to applyGenerationResult().
-        await new Promise((r) => setTimeout(r, prefersReducedMotion ? 0 : 400));
+        const response = await fetch('/api/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                url: urlInput,
+                test_types: testTypes
+            }),
+            signal: controller.signal
+        });
+
+        let payload = null;
+        try {
+            payload = await response.json();
+        } catch (_) {
+            payload = null;
+        }
+
+        if (!response.ok) {
+            let message = (payload && payload.error)
+                ? payload.error
+                : 'Generation failed. Check the URL and that Ollama is running locally.';
+            const rejected = payload && payload.details && payload.details.rejected_reasons;
+            if (rejected && Object.keys(rejected).length) {
+                const reasons = Object.entries(rejected)
+                    .map(([reason, count]) => `${reason}: ${count}`)
+                    .join(', ');
+                message += ` Validation rejections: ${reasons}.`;
+            }
+            setAgentError(message);
+            return;
+        }
 
         showResultsShell(wantsFunctional, wantsNegative);
-        applyGenerationResult(null);
+        applyGenerationResult(payload);
+    } catch (err) {
+        if (err && err.name === 'AbortError') {
+            setAgentError('Generation timed out. The local model may still be loading.');
+        } else {
+            setAgentError('Could not reach the local API. Is the Flask app running?');
+        }
     } finally {
+        clearTimeout(abortTimer);
         setBusy(false);
     }
 }
@@ -245,11 +326,12 @@ function copyEditorCode() {
 function downloadCode() {
     if (!generatedSuiteCode) return;
     const blob = new Blob([generatedSuiteCode], { type: 'text/x-python' });
+    const objectUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'generated_tests.py';
+    a.href = objectUrl;
+    a.download = generatedFilename || 'generated_tests.py';
     a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 function initReveal() {
@@ -279,7 +361,7 @@ function initNavScroll() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-    updateSelectionCount();
+    updateGenerateButtonState();
     initReveal();
     initNavScroll();
 

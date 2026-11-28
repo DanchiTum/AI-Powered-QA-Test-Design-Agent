@@ -1,0 +1,31 @@
+import pytest
+
+from app import app
+
+
+@pytest.fixture
+def client():
+    app.config["TESTING"] = True
+    with app.test_client() as test_client:
+        yield test_client
+
+
+SAMPLE_HTML = """
+<!doctype html>
+<html>
+<head><title>Login Lab</title></head>
+<body>
+  <h1>Login</h1>
+  <form id="login" method="post" action="/login">
+    <label for="username">Username</label>
+    <input id="username" name="username" type="text" required>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" required>
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email">
+    <button type="submit">Login</button>
+  </form>
+  <a href="/about">About</a>
+</body>
+</html>
+"""

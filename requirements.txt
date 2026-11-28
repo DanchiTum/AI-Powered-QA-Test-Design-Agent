@@ -1,2 +1,8 @@
 Flask==3.0.3
-gunicorn
+gunicorn; sys_platform != "win32"
+requests
+beautifulsoup4
+python-dotenv
+pytest
+playwright
+pytest-playwright

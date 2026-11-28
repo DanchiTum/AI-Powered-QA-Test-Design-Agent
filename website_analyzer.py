@@ -1,0 +1,751 @@
+"""Fetch a public web page and extract compact, structured UI evidence."""
+
+from __future__ import annotations
+
+import ipaddress
+import socket
+from typing import Any
+from urllib.parse import urljoin, urlparse, urlunparse
+
+import requests
+from bs4 import BeautifulSoup, Comment, Tag
+
+MAX_HTML_BYTES = 2 * 1024 * 1024
+MAX_REDIRECTS = 5
+REQUEST_TIMEOUT = 10
+MAX_LINKS = 25
+MAX_ELEMENTS = 80
+MAX_VISIBLE_TEXT = 40
+MAX_TEXT_LEN = 160
+MAX_OPTIONS = 20
+
+BLOCKED_HOST_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".intranet",
+    ".lan",
+    ".home",
+    ".corp",
+)
+BLOCKED_HOSTS = {
+    "localhost",
+    "localhost.localdomain",
+    "metadata.google.internal",
+    "metadata",
+}
+WELL_KNOWN_NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+SKIP_INPUT_TYPES = {"hidden", "image", "reset"}
+
+
+class WebsiteAnalyzerError(Exception):
+    def __init__(self, message: str, code: str = "analyze_error") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def analyze_website(url: str) -> dict[str, Any]:
+    html, final_url = fetch_public_html(url)
+    return parse_html(html, final_url)
+
+
+def parse_html(html: str, page_url: str) -> dict[str, Any]:
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style", "noscript", "template"]):
+        tag.decompose()
+
+    title = ""
+    if soup.title and soup.title.string:
+        title = _clean_text(soup.title.string, 200)
+
+    form_nodes = soup.find_all("form")
+    controls: list[tuple[int, dict[str, Any]]] = []
+    links: list[tuple[int, dict[str, Any]]] = []
+    for dom_idx, tag in enumerate(soup.find_all(["input", "textarea", "select", "button", "a"])):
+        extracted = _extract_element(tag, soup, page_url, form_nodes)
+        if not extracted:
+            continue
+        if extracted["role"] == "link":
+            if len(links) < MAX_LINKS:
+                links.append((dom_idx, extracted))
+        else:
+            if len(controls) < MAX_ELEMENTS:
+                controls.append((dom_idx, extracted))
+
+    link_budget = max(0, min(MAX_LINKS, MAX_ELEMENTS - len(controls)))
+    combined = sorted(controls + links[:link_budget], key=lambda pair: pair[0])
+    elements: list[dict[str, Any]] = []
+    for counter, (_, extracted) in enumerate(combined, start=1):
+        extracted["element_id"] = f"el_{counter:03d}"
+        elements.append(extracted)
+
+    forms = [
+        _extract_form(form, index, page_url, elements)
+        for index, form in enumerate(form_nodes)
+    ]
+    radio_groups = _radio_groups(elements)
+    instructions = _extract_instructions(soup)
+    headings = _extract_headings(soup)
+    visible_text = _extract_visible_text(soup)
+
+    selectors = []
+    for item in elements:
+        loc = item.get("locator") or {}
+        key = loc.get("css") or ""
+        if loc.get("index"):
+            key = f"{key}:nth({loc['index']})"
+        if key:
+            selectors.append(key)
+
+    return {
+        "url": page_url,
+        "title": title,
+        "headings": headings,
+        "elements": elements,
+        "forms": forms,
+        "radio_groups": radio_groups,
+        "buttons": [item for item in elements if item.get("role") == "button"],
+        "links": [item for item in elements if item.get("role") == "link"],
+        "selectors": list(dict.fromkeys(selectors)),
+        "instructions": instructions,
+        "visible_text": visible_text,
+    }
+
+
+def catalog_by_id(analysis: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {item["element_id"]: item for item in analysis.get("elements") or [] if item.get("element_id")}
+
+
+def fetch_public_html(url: str) -> tuple[str, str]:
+    current = _normalize_url(url)
+    session = requests.Session()
+    session.trust_env = False
+    headers = {
+        "User-Agent": "QA-Test-Design-Agent/1.0 (+local-dev)",
+        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+    }
+
+    last_error = "Website is unavailable."
+    for _ in range(MAX_REDIRECTS + 1):
+        _assert_safe_url(current)
+        try:
+            response = session.get(
+                current,
+                headers=headers,
+                timeout=REQUEST_TIMEOUT,
+                allow_redirects=False,
+                stream=True,
+            )
+        except requests.Timeout as exc:
+            raise WebsiteAnalyzerError(
+                "Timed out while fetching the website.",
+                "website_timeout",
+            ) from exc
+        except requests.RequestException as exc:
+            raise WebsiteAnalyzerError(
+                "Website is unavailable.",
+                "website_unavailable",
+            ) from exc
+
+        if 300 <= response.status_code < 400:
+            location = response.headers.get("Location")
+            response.close()
+            if not location:
+                raise WebsiteAnalyzerError(
+                    "Website returned a redirect without a Location header.",
+                    "website_unavailable",
+                )
+            current = urljoin(current, location)
+            continue
+
+        if response.status_code >= 400:
+            response.close()
+            raise WebsiteAnalyzerError(
+                f"Website returned HTTP {response.status_code}.",
+                "website_unavailable",
+            )
+
+        content_type = (response.headers.get("Content-Type") or "").lower()
+        if content_type and "html" not in content_type and "xml" not in content_type:
+            response.close()
+            raise WebsiteAnalyzerError(
+                "The URL did not return HTML.",
+                "website_unavailable",
+            )
+
+        length = response.headers.get("Content-Length")
+        if length:
+            try:
+                if int(length) > MAX_HTML_BYTES:
+                    response.close()
+                    raise WebsiteAnalyzerError(
+                        "Website response is too large.",
+                        "website_unavailable",
+                    )
+            except ValueError:
+                pass
+
+        html = _read_limited(response)
+        return html, current
+
+    raise WebsiteAnalyzerError(last_error, "unsafe_redirect")
+
+
+def _read_limited(response: requests.Response) -> str:
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        for chunk in response.iter_content(chunk_size=8192):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_HTML_BYTES:
+                raise WebsiteAnalyzerError(
+                    "Website response is too large.",
+                    "website_unavailable",
+                )
+            chunks.append(chunk)
+    finally:
+        response.close()
+
+    encoding = response.encoding or "utf-8"
+    return b"".join(chunks).decode(encoding, errors="replace")
+
+
+def _normalize_url(url: str) -> str:
+    if not url or not isinstance(url, str):
+        raise WebsiteAnalyzerError("A website URL is required.", "invalid_url")
+    raw = url.strip()
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise WebsiteAnalyzerError(
+            "Enter a valid http or https URL.",
+            "invalid_url",
+        )
+    if parsed.username or parsed.password:
+        raise WebsiteAnalyzerError(
+            "URLs with credentials are not allowed.",
+            "unsafe_url",
+        )
+    return urlunparse(
+        (parsed.scheme.lower(), parsed.netloc, parsed.path or "/", parsed.params, parsed.query, "")
+    )
+
+
+def _assert_safe_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise WebsiteAnalyzerError("Only http and https URLs are allowed.", "unsafe_url")
+    if parsed.username or parsed.password:
+        raise WebsiteAnalyzerError("URLs with credentials are not allowed.", "unsafe_url")
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise WebsiteAnalyzerError("Enter a valid http or https URL.", "invalid_url")
+    if host in BLOCKED_HOSTS or any(host.endswith(suffix) for suffix in BLOCKED_HOST_SUFFIXES):
+        raise WebsiteAnalyzerError(
+            "That host is not allowed.",
+            "unsafe_url",
+        )
+
+    _assert_public_host(host)
+
+
+def _assert_public_host(host: str) -> None:
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+
+    if literal is not None:
+        if _is_blocked_ip(literal):
+            raise WebsiteAnalyzerError("That address is not allowed.", "unsafe_url")
+        return
+
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise WebsiteAnalyzerError(
+            "Could not resolve the website hostname.",
+            "website_unavailable",
+        ) from exc
+
+    if not infos:
+        raise WebsiteAnalyzerError(
+            "Could not resolve the website hostname.",
+            "website_unavailable",
+        )
+
+    for info in infos:
+        ip_str = info[4][0]
+        ip = ipaddress.ip_address(ip_str)
+        if _is_blocked_ip(ip):
+            raise WebsiteAnalyzerError(
+                "That host resolves to a private or reserved address.",
+                "unsafe_url",
+            )
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in WELL_KNOWN_NAT64_PREFIX:
+            embedded_ipv4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            return _is_blocked_ip(embedded_ipv4)
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or not ip.is_global
+    )
+
+
+def _extract_element(
+    tag: Tag,
+    soup: BeautifulSoup,
+    page_url: str,
+    form_nodes: list[Tag],
+) -> dict[str, Any] | None:
+    if tag.name == "input" and (tag.get("type") or "text").lower() in SKIP_INPUT_TYPES:
+        return None
+    if tag.name == "button" and (tag.get("type") or "submit").lower() == "reset":
+        return None
+    if tag.name == "a":
+        href = (tag.get("href") or "").strip()
+        if not href or href.lower().startswith(("javascript:", "mailto:", "tel:")):
+            return None
+
+    field_type = _field_type(tag)
+    role = _role_for(tag, field_type)
+    form = tag.find_parent("form")
+    form_index = form_nodes.index(form) if form in form_nodes else None
+    label = _label_for(tag, soup, role)
+    locator = unique_locator(tag, soup)
+    validation = _validation_attrs(tag)
+    item: dict[str, Any] = {
+        "tag": tag.name,
+        "type": field_type,
+        "role": role,
+        "name": _clean_text(tag.get("name") or "", 80),
+        "html_id": _clean_text(tag.get("id") or "", 80),
+        "label": label,
+        "placeholder": _clean_text(tag.get("placeholder") or "", 80),
+        "autocomplete": _clean_text(tag.get("autocomplete") or "", 40),
+        "locator": locator,
+        "required": bool(validation.get("required")),
+        "disabled": tag.has_attr("disabled"),
+        "readonly": tag.has_attr("readonly"),
+        "validation": validation,
+        "form_html_id": _clean_text((form.get("id") if form else "") or "", 80),
+        "form_index": form_index,
+    }
+    event_handlers = sorted(
+        str(attribute)[2:].lower()
+        for attribute in tag.attrs
+        if str(attribute).lower().startswith("on")
+    )
+    if event_handlers:
+        item["event_handlers"] = event_handlers
+
+    list_id = tag.get("list")
+    if list_id:
+        datalist = soup.find("datalist", id=str(list_id))
+        if datalist:
+            options = [
+                _clean_text(str(option.get("value") or ""), 80)
+                for option in datalist.find_all("option")
+            ]
+            item["datalist_options"] = [value for value in options if value][:8]
+    testid = tag.get("data-testid") or tag.get("data-test") or tag.get("data-cy") or tag.get("data-qa")
+    if testid:
+        item["data_testid"] = _clean_text(str(testid), 80)
+
+    if role == "checkbox":
+        item["checked"] = tag.has_attr("checked")
+        item["value"] = _clean_text(tag.get("value") or "on", 80)
+    elif role == "radio":
+        item["checked"] = tag.has_attr("checked")
+        item["value"] = _clean_text(tag.get("value") or "", 80)
+        item["group"] = _clean_text(tag.get("name") or "", 80)
+    elif role == "select":
+        item["multiple"] = tag.has_attr("multiple")
+        item["options"] = _select_options(tag)
+        selected = next((opt["value"] for opt in item["options"] if opt.get("selected")), "")
+        item["selected"] = selected
+    elif role == "button":
+        item["text"] = _control_text(tag)
+        item["button_type"] = (tag.get("type") or "submit").lower()
+    elif role == "file":
+        item["accept"] = _clean_text(str(tag.get("accept") or ""), 120)
+    elif role == "link":
+        href = (tag.get("href") or "").strip()
+        item["text"] = _clean_text(tag.get_text(" ", strip=True), 80)
+        item["href"] = _clean_text(href, 300)
+        item["absolute_href"] = _clean_text(urljoin(page_url, href), 300)
+    else:
+        item["value"] = _clean_text(tag.get("value") or "", 80)
+    return item
+
+
+def unique_locator(tag: Tag, soup: BeautifulSoup) -> dict[str, Any]:
+    candidates: list[tuple[str, str]] = []
+    tag_id = tag.get("id")
+    if tag_id and _count_ids(soup, str(tag_id)) == 1:
+        if _is_safe_identifier(str(tag_id)):
+            candidates.append(("id", f"#{tag_id}"))
+        else:
+            candidates.append(("id_attr", f'{tag.name}[id="{_escape_attr(str(tag_id))}"]'))
+
+    for attr in ("data-testid", "data-test", "data-cy", "data-qa"):
+        testid = tag.get(attr)
+        if testid:
+            candidates.append(("testid", f'{tag.name}[{attr}="{_escape_attr(str(testid))}"]'))
+            break
+
+    name = tag.get("name")
+    type_attr = (tag.get("type") or "").lower()
+    value = tag.get("value")
+    if name and type_attr in {"radio", "checkbox"} and value is not None:
+        candidates.append(
+            ("name_value", f'{tag.name}[name="{_escape_attr(str(name))}"][value="{_escape_attr(str(value))}"]')
+        )
+    if name:
+        candidates.append(("name", f'{tag.name}[name="{_escape_attr(str(name))}"]'))
+
+    aria_label = tag.get("aria-label")
+    if aria_label:
+        candidates.append(("aria_label", f'{tag.name}[aria-label="{_escape_attr(str(aria_label))}"]'))
+
+    if tag.name == "a":
+        href = (tag.get("href") or "").strip()
+        if href and len(href) <= 80 and '"' not in href and "\n" not in href:
+            candidates.append(("href", f'a[href="{_escape_attr(href)}"]'))
+
+    if type_attr:
+        candidates.append(("type", f'{tag.name}[type="{_escape_attr(type_attr)}"]'))
+
+    anchored_path = _css_path(tag, soup)
+    if anchored_path:
+        candidates.append(("css_path", anchored_path))
+    candidates.append(("tag", tag.name))
+
+    chosen_strategy = "tag"
+    chosen_css = tag.name
+    best_matches: list[Tag] = []
+    for strategy, css in candidates:
+        found = _select(soup, css)
+        if tag not in found:
+            continue
+        if len(found) == 1 and found[0] is tag:
+            return {
+                "css": css,
+                "index": 0,
+                "unique": True,
+                "strategy": strategy,
+            }
+        if not best_matches or len(found) < len(best_matches):
+            chosen_strategy = strategy
+            chosen_css = css
+            best_matches = found
+
+    index = best_matches.index(tag) if tag in best_matches else 0
+    return {
+        "css": chosen_css,
+        "index": index,
+        "unique": False,
+        "strategy": f"{chosen_strategy}_indexed",
+    }
+
+
+def _select(soup: BeautifulSoup, css: str) -> list[Tag]:
+    try:
+        return [node for node in soup.select(css) if isinstance(node, Tag)]
+    except Exception:
+        return []
+
+
+def _count_ids(soup: BeautifulSoup, tag_id: str) -> int:
+    return len(soup.find_all(id=tag_id))
+
+
+def _css_path(tag: Tag, soup: BeautifulSoup | None = None) -> str:
+    parts: list[str] = []
+    current: Tag | None = tag
+    depth = 0
+    while current is not None and isinstance(current, Tag) and current.name and depth < 16:
+        if depth > 0:
+            cid = current.get("id")
+            if cid and _is_safe_identifier(str(cid)) and (soup is None or _count_ids(soup, str(cid)) == 1):
+                parts.append(f"#{cid}")
+                break
+
+        parent = current.parent
+        if not isinstance(parent, Tag):
+            parts.append(current.name)
+            break
+        same = [child for child in parent.find_all(current.name, recursive=False)]
+        if len(same) == 1:
+            parts.append(current.name)
+        else:
+            parts.append(f"{current.name}:nth-of-type({same.index(current) + 1})")
+        if current.name in {"html", "body"}:
+            break
+        current = parent
+        depth += 1
+    return " > ".join(reversed(parts))
+
+
+def _extract_form(
+    form: Tag,
+    form_index: int,
+    page_url: str,
+    elements: list[dict[str, Any]],
+) -> dict[str, Any]:
+    raw_action = (form.get("action") or "").strip()
+    if raw_action.lower().startswith("javascript:"):
+        action_url = ""
+    elif raw_action:
+        action_url = urljoin(page_url, raw_action)
+    else:
+        action_url = page_url
+
+    method = (form.get("method") or "get").lower()
+    owned_ids = [
+        item["element_id"]
+        for item in elements
+        if item.get("form_index") == form_index
+    ]
+    inputs = [
+        item
+        for item in elements
+        if item["element_id"] in owned_ids and item["role"] not in {"button", "link"}
+    ]
+    buttons = [
+        item
+        for item in elements
+        if item["element_id"] in owned_ids and item["role"] == "button"
+    ]
+    submit = next((item["element_id"] for item in buttons), "")
+    heading = form.find_previous(["h1", "h2", "h3"])
+    return {
+        "form_index": form_index,
+        "html_id": _clean_text(form.get("id") or "", 80),
+        "name": _clean_text(form.get("name") or "", 80),
+        "context": _clean_text(heading.get_text(" ", strip=True) if heading else "", 120),
+        "action": _clean_text(action_url, 300),
+        "method": method,
+        "novalidate": form.has_attr("novalidate"),
+        "element_ids": owned_ids,
+        "inputs": inputs,
+        "buttons": buttons,
+        "submit_element_id": submit,
+        "action_is_not_expected_redirect": True,
+    }
+
+
+def _radio_groups(elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for item in elements:
+        if item.get("role") != "radio" or not item.get("group"):
+            continue
+        groups.setdefault(item["group"], []).append(item)
+    result = []
+    for name, items in groups.items():
+        checked = next((item["element_id"] for item in items if item.get("checked")), "")
+        result.append(
+            {
+                "name": name,
+                "element_ids": [item["element_id"] for item in items],
+                "checked_element_id": checked,
+                "values": [item.get("value") or "" for item in items],
+                "required": any(item.get("required") for item in items),
+            }
+        )
+    return result
+
+
+def _select_options(tag: Tag) -> list[dict[str, Any]]:
+    options = []
+    for option in tag.find_all("option"):
+        value = option.get("value")
+        text = _clean_text(option.get_text(" ", strip=True), 80)
+        if value is None:
+            value = text
+        parent_group = option.find_parent("optgroup")
+        options.append(
+            {
+                "value": _clean_text(str(value), 80),
+                "text": text,
+                "selected": option.has_attr("selected"),
+                "disabled": option.has_attr("disabled")
+                or bool(parent_group and parent_group.has_attr("disabled")),
+            }
+        )
+        if len(options) >= MAX_OPTIONS:
+            break
+    if options and not tag.has_attr("multiple") and not any(opt["selected"] for opt in options):
+        first_enabled = next((opt for opt in options if not opt.get("disabled")), options[0])
+        first_enabled["selected"] = True
+    return options
+
+
+def _extract_headings(soup: BeautifulSoup) -> list[str]:
+    headings: list[str] = []
+    seen: set[str] = set()
+    for node in soup.find_all(["h1", "h2", "h3"]):
+        cleaned = _clean_text(node.get_text(" ", strip=True), MAX_TEXT_LEN)
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        headings.append(cleaned)
+        if len(headings) >= 10:
+            break
+    return headings
+
+
+def _extract_instructions(soup: BeautifulSoup) -> list[str]:
+    texts: list[str] = []
+    seen: set[str] = set()
+    nodes = []
+    nodes.extend(soup.find_all(["legend", "p", "small", "label"]))
+    nodes.extend(soup.select("[class*='hint'], [class*='help'], [class*='instruction'], [aria-live]"))
+    for node in nodes:
+        if not isinstance(node, Tag):
+            continue
+        cleaned = _clean_text(node.get_text(" ", strip=True), MAX_TEXT_LEN)
+        if len(cleaned) < 8 or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        texts.append(cleaned)
+        if len(texts) >= 12:
+            break
+    return texts
+
+
+def _extract_visible_text(soup: BeautifulSoup) -> list[str]:
+    texts: list[str] = []
+    seen: set[str] = set()
+    for string in soup.stripped_strings:
+        cleaned = _clean_text(string, MAX_TEXT_LEN)
+        if len(cleaned) < 2 or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        texts.append(cleaned)
+        if len(texts) >= MAX_VISIBLE_TEXT:
+            break
+    return texts
+
+
+def _field_type(tag: Tag) -> str:
+    if tag.name == "textarea":
+        return "textarea"
+    if tag.name == "select":
+        return "select"
+    if tag.name == "button":
+        return (tag.get("type") or "submit").lower()
+    if tag.name == "a":
+        return "link"
+    return (tag.get("type") or "text").lower()
+
+
+def _role_for(tag: Tag, field_type: str) -> str:
+    if tag.name == "a":
+        return "link"
+    if tag.name == "button" or field_type in {"submit", "button"}:
+        return "button"
+    if tag.name == "select" or field_type == "select":
+        return "select"
+    if field_type == "checkbox":
+        return "checkbox"
+    if field_type == "radio":
+        return "radio"
+    if field_type == "file":
+        return "file"
+    if field_type == "password":
+        return "password"
+    if field_type == "email":
+        return "email"
+    return "textbox"
+
+
+def _validation_attrs(field: Tag) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    if field.has_attr("required"):
+        data["required"] = True
+    if field.has_attr("pattern"):
+        data["pattern"] = _clean_text(str(field.get("pattern")), 120)
+    for attr in ("minlength", "maxlength", "min", "max", "step"):
+        if field.has_attr(attr):
+            data[attr] = _clean_text(str(field.get(attr)), 40)
+    if field.get("type"):
+        data["type"] = str(field.get("type")).lower()
+    if field.has_attr("aria-required") and str(field.get("aria-required")).lower() == "true":
+        data["required"] = True
+    if field.has_attr("disabled"):
+        data["disabled"] = True
+    if field.has_attr("readonly"):
+        data["readonly"] = True
+    if field.has_attr("multiple"):
+        data["multiple"] = True
+    return data
+
+
+def _label_for(field: Tag, root: Tag | BeautifulSoup, role: str = "") -> str:
+    field_id = field.get("id")
+    if field_id and hasattr(root, "find"):
+        label = root.find("label", attrs={"for": field_id})
+        if label:
+            return _clean_text(label.get_text(" ", strip=True), 80)
+
+    parent_label = field.find_parent("label")
+    if parent_label:
+        return _clean_text(parent_label.get_text(" ", strip=True), 80)
+
+    for aria_attr in ("aria-labelledby", "aria-describedby"):
+        ref_id = field.get(aria_attr)
+        if ref_id and hasattr(root, "find"):
+            parts: list[str] = []
+            for token in str(ref_id).split():
+                ref = root.find(id=token)
+                if ref:
+                    txt = _clean_text(ref.get_text(" ", strip=True), 80)
+                    if txt:
+                        parts.append(txt)
+            if parts:
+                return _clean_text(" ".join(parts), 80)
+
+    explicit = field.get("aria-label") or field.get("placeholder") or field.get("title") or field.get("name")
+    if explicit:
+        return _clean_text(str(explicit), 80)
+
+    if role in {"checkbox", "radio"}:
+        for sib in (field.next_sibling, field.previous_sibling):
+            if sib is not None and not isinstance(sib, (Tag, Comment)):
+                text = _clean_text(str(sib), 60)
+                if text:
+                    return text
+    return ""
+
+
+def _control_text(tag: Tag) -> str:
+    text = _clean_text(tag.get_text(" ", strip=True), 80)
+    return text or _clean_text(tag.get("value") or tag.get("aria-label") or tag.get("title") or "", 80)
+
+
+def _is_safe_identifier(value: str) -> bool:
+    if not value or not (value[0].isalpha() or value[0] == "_"):
+        return False
+    return all(ch.isalnum() or ch in "-_" for ch in value)
+
+
+def _escape_attr(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')[:80]
+
+
+def _clean_text(value: Any, max_len: int = MAX_TEXT_LEN) -> str:
+    raw = "".join(ch if ch >= " " or ch in "\t\n\r" else " " for ch in str(value or ""))
+    return " ".join(raw.split())[:max_len]
