@@ -22,13 +22,19 @@ def _analysis():
 
 
 def _model_scenario(test):
+    assertions = []
+    for assertion in test["assertions"]:
+        normalized = dict(assertion)
+        if isinstance(normalized.get("after_action_index"), int):
+            normalized["after_action_index"] -= 1
+        assertions.append(normalized)
     return {
         "type": test["type"],
         "title": test["title"],
         "actions": [
             action for action in test["actions"] if action.get("op") != "goto"
         ],
-        "assertions": test["assertions"],
+        "assertions": assertions,
     }
 
 
@@ -95,6 +101,104 @@ def test_generated_python_is_valid_and_avoids_invented_messages():
     assert "SuperSecretPassword" not in code
     assert "tomsmith" not in code
     assert "pytest.skip" not in code
+
+
+def test_unknown_visibility_uses_dom_presence_and_visible_assertions_need_evidence():
+    unknown = parse_html(
+        '<button id="control">Control</button>',
+        "https://example.com/unknown-visibility",
+    )
+    button_id = unknown["elements"][0]["element_id"]
+    rejected = sanitize_tests(
+        [
+            {
+                "type": "functional",
+                "actions": [{"op": "goto", "url": unknown["url"]}],
+                "assertions": [{"op": "expect_visible", "element_id": button_id}],
+            }
+        ],
+        unknown,
+        ["functional"],
+    )
+    assert rejected == []
+
+    evidence = parse_html(
+        '<button id="control" style="display:block!important;'
+        'visibility:visible!important">Control</button>',
+        "https://example.com/known-visibility",
+    )
+    visible_button = evidence["elements"][0]
+    visible_tests = sanitize_tests(
+        [
+            {
+                "type": "functional",
+                "actions": [{"op": "goto", "url": evidence["url"]}],
+                "assertions": [
+                    {"op": "expect_visible", "element_id": visible_button["element_id"]}
+                ],
+            }
+        ],
+        evidence,
+        ["functional"],
+    )
+    assert any(
+        assertion.get("op") == "expect_visible"
+        and assertion.get("element_id") == visible_button["element_id"]
+        for test in visible_tests
+        for assertion in test["assertions"]
+    )
+    assert not any(
+        assertion.get("op") == "expect_visible"
+        for test in deterministic_tests(unknown, ["functional"])
+        for assertion in test["assertions"]
+    )
+
+
+def test_hidden_multistep_controls_are_omitted_with_a_specific_diagnostic():
+    analysis = parse_html(
+        """
+        <form>
+          <label for="first">First step</label><input id="first">
+          <section id="later" hidden>
+            <label for="second">Second step</label><input id="second">
+          </section>
+          <button type="button" onclick="showNextStep()">Next</button>
+        </form>
+        """,
+        "https://example.com/wizard",
+    )
+    result = generate_tests(
+        analysis,
+        ["functional"],
+        depth="comprehensive",
+        mode="rule_based_only",
+    )
+    hidden = next(
+        item for item in analysis["elements"] if item.get("html_id") == "second"
+    )
+    assert not any(
+        action.get("element_id") == hidden["element_id"]
+        for test in deterministic_tests(analysis, ["functional"])
+        for action in test["actions"]
+    )
+    diagnostic = next(
+        item
+        for item in result["summary"]["uncovered_primary_controls"]
+        if item["element_id"] == hidden["element_id"]
+    )
+    assert "initially hidden" in diagnostic["reason"]
+
+
+def test_non_latin_test_names_transliterate_to_readable_python_identifiers():
+    analysis = parse_html(
+        '<label for="name">Назва профілю</label><input id="name">',
+        "https://example.com/profile",
+    )
+    tests = deterministic_tests(analysis, ["functional"])
+
+    assert len(tests) == 1
+    assert tests[0]["function_name"].startswith("test_enter_and_clear_nazva_profilyu")
+    assert tests[0]["function_name"].isidentifier()
 
 
 def test_generated_code_only_imports_dependencies_it_uses_and_is_pep8_sized():
@@ -289,7 +393,7 @@ def test_expected_result_is_derived_from_verified_assertions():
                 "expected_result": "The page title is Login Lab.",
                 "actions": [{"op": "goto", "url": analysis["url"]}],
                 "assertions": [
-                    {"op": "expect_visible", "element_id": username["element_id"]}
+                    {"op": "expect_attached", "element_id": username["element_id"]}
                 ],
             }
         ],
@@ -299,7 +403,7 @@ def test_expected_result_is_derived_from_verified_assertions():
 
     assert len(cleaned) == 1
     assert cleaned[0]["expected_result"] == (
-        f"Verify Username ({username['element_id']}) is visible."
+        f"Verify Username ({username['element_id']}) is present in the DOM."
     )
 
 
@@ -366,12 +470,23 @@ def test_checkbox_uncheck_scenario_asserts_both_states_in_execution_order():
         ["functional"],
         depth="extended",
     )
-    uncheck = next(test for test in checked_tests if test["title"] == "Uncheck Choice")
-    assert [action["op"] for action in uncheck["actions"]] == ["goto", "uncheck"]
+    uncheck = next(
+        test for test in checked_tests
+        if test["title"] == "Uncheck and re-check Choice"
+    )
+    assert [action["op"] for action in uncheck["actions"]] == [
+        "goto",
+        "uncheck",
+        "check",
+    ]
     assert [
         (assertion["op"], assertion["after_action_index"])
         for assertion in uncheck["assertions"]
-    ] == [("expect_checked", 1), ("expect_unchecked", 2)]
+    ] == [
+        ("expect_checked", 1),
+        ("expect_unchecked", 2),
+        ("expect_checked", 3),
+    ]
 
     uncheck_recheck = next(
         test for test in checked_tests if test["title"] == "Uncheck and re-check Choice"
@@ -622,12 +737,12 @@ def test_dropdown_rejects_option_text_as_a_value_and_generates_ordered_transitio
         action["value"]
         for action in transition["actions"]
         if action["op"] == "select_option"
-    ] == ["ca", "us"]
+    ] == ["us", "ca"]
     assert [
         (assertion["value"], assertion["after_action_index"])
         for assertion in transition["assertions"]
         if assertion["op"] == "expect_selected_option"
-    ] == [("ca", 2), ("us", 3)]
+    ] == [("us", 1), ("us", 2), ("ca", 3)]
     assert "Canada" in transition["description"]
     assert 'value="ca"' in transition["description"]
     assert all(
@@ -656,8 +771,10 @@ def test_select_titles_do_not_repeat_option_text_from_nested_labels():
         test for test in deterministic_tests(analysis, ["functional"])
         if any(action.get("op") == "select_option" for action in test["actions"])
     )
-    assert selection["title"] == "Select One in my-select"
-    assert selection["function_name"] == "test_select_one_in_my_select"
+    assert selection["title"].startswith("Change my-select from")
+    assert selection["function_name"].startswith("test_change_my_select_from")
+    assert "Open this select menu Open this select menu" not in selection["title"]
+    assert [action["value"] for action in selection["actions"][1:]] == ["one", "two"]
 
 
 def test_radio_scenarios_use_radio_language_and_generated_function_names():
@@ -679,9 +796,8 @@ def test_radio_scenarios_use_radio_language_and_generated_function_names():
     assert f"def {radio_test['function_name']}(" in code
     assert len({test["function_name"] for test in tests}) == len(tests)
     assert any(
-        [action.get("op") for action in test["actions"]] == ["goto"]
-        and any(assertion.get("op") == "expect_unchecked" for assertion in test["assertions"])
-        for test in tests
+        assertion.get("op") == "expect_unchecked"
+        for assertion in radio_test["assertions"]
     )
 
 
@@ -819,11 +935,14 @@ def test_hybrid_skips_ai_when_static_analysis_has_no_supported_controls():
         "https://example.com/dynamic",
     )
     with patch("ai_service._chat", side_effect=AssertionError("Ollama called")):
-        result = generate_tests(analysis, ["functional"], mode="hybrid")
+        try:
+            generate_tests(analysis, ["functional"], mode="hybrid")
+        except AIServiceError as exc:
+            assert exc.code == "no_usable_tests"
+            assert "dynamic behavior remains untested" in exc.details["fallback_reason"]
+        else:
+            raise AssertionError("Unsupported JavaScript behavior must not be invented")
 
-    assert result["summary"]["ai_request_count"] == 0
-    assert "dynamic behavior remains untested" in result["summary"]["fallback_reason"]
-    assert {test["origin"] for test in result["tests"]} == {"rule_based_fallback"}
 
 
 def test_accepted_ai_scenario_survives_a_timed_out_repair_request():
@@ -924,8 +1043,10 @@ def test_configured_login_outcome_runs_with_environment_guard_instead_of_uncondi
     assert "import pytest" in code
     assert "if not qa_username or not qa_password or not qa_email:" in code
     assert 'expect(page).to_have_url("https://example.com/dashboard")' in code
-    assert "page.goto(TARGET_URL)" in code
-    assert code.index("page.goto(TARGET_URL)") < code.index(".fill(qa_username)")
+    assert 'page.goto(TARGET_URL, wait_until="domcontentloaded")' in code
+    assert code.index(
+        'page.goto(TARGET_URL, wait_until="domcontentloaded")'
+    ) < code.index(".fill(qa_username)")
     assert code.index("if not qa_username or not qa_password or not qa_email:") < code.index(
         "pytest.skip"
     )
@@ -978,6 +1099,129 @@ def test_trusted_generated_checkbox_and_dropdown_templates_run_on_local_fixture(
         assert not page.locator("#second").is_checked()
         assert page.locator("#color").input_value() == "blue"
         browser.close()
+
+
+def test_generated_link_navigation_popup_fragment_and_download_run_locally():
+    from playwright.sync_api import sync_playwright
+
+    fixture = """
+    <a id="same" href="/destination">Same tab</a>
+    <a id="popup" href="/popup" target="_blank">Popup</a>
+    <a id="file" href="/file" download="report.txt">Download</a>
+    <a id="fragment" href="#section">Section</a>
+    <div id="section">Target section</div>
+    """
+    analysis = parse_html(fixture, "https://fixture.invalid/links")
+    tests = deterministic_tests(analysis, ["functional"], "extended")
+    assert len(tests) == 4
+    code = render_playwright_code(tests, analysis)
+    ast.parse(code)
+    assert "with page.expect_popup() as popup_info:" in code
+    assert "expect(popup_page).to_have_url(" in code
+    assert "with page.expect_download() as download_info:" in code
+    assert 'download.suggested_filename == "report.txt"' in code
+    namespace = {}
+    exec(compile(code, "<trusted link template>", "exec"), namespace)
+
+    def fulfill(route):
+        requested_url = route.request.url
+        if requested_url.endswith("/links"):
+            route.fulfill(content_type="text/html", body=fixture)
+        elif requested_url.endswith("/file"):
+            route.fulfill(
+                body=b"fixture content",
+                headers={
+                    "Content-Type": "text/plain",
+                    "Content-Disposition": 'attachment; filename="report.txt"',
+                },
+            )
+        else:
+            route.fulfill(content_type="text/html", body="<p>Destination</p>")
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        context = browser.new_context()
+        context.route("**/*", fulfill)
+        page = context.new_page()
+        for test in tests:
+            namespace[test["function_name"]](page)
+        assert page.url == "https://fixture.invalid/links#section"
+        context.close()
+        browser.close()
+
+
+def test_unnamed_select_and_datalist_scenarios_execute_with_verified_locators():
+    from playwright.sync_api import sync_playwright
+
+    fixture = """
+    <select><option value="one">One</option><option value="two">Two</option></select>
+    <input list="cities">
+    <datalist id="cities"><option value="Rome"></datalist>
+    """
+    analysis = parse_html(fixture, "https://fixture.invalid/unnamed-select")
+    assert all(element["locator"]["unique"] for element in analysis["elements"])
+    tests = deterministic_tests(analysis, ["functional"], "extended")
+    assert len(tests) == 2
+    code = render_playwright_code(tests, analysis)
+    ast.parse(code)
+    namespace = {}
+    exec(compile(code, "<unnamed select fixture>", "exec"), namespace)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.route(
+            "**/*",
+            lambda route: route.fulfill(content_type="text/html", body=fixture),
+        )
+        for test in tests:
+            namespace[test["function_name"]](page)
+        assert page.locator("select").input_value() == "two"
+        assert page.locator('input[list="cities"]').input_value() == ""
+        browser.close()
+
+
+def test_unsupported_link_outcomes_are_not_generated_or_accepted():
+    analysis = parse_html(
+        """
+        <a id="placeholder" href="#">Placeholder</a>
+        <a id="missing-fragment" href="#missing">Missing section</a>
+        <a id="script" href="javascript:openPage()">Script navigation</a>
+        <a id="named" href="/destination" target="named-window">Named window</a>
+        """,
+        "https://fixture.invalid/links",
+    )
+    links = {
+        element["html_id"]: element
+        for element in analysis["elements"]
+        if element.get("role") == "link"
+    }
+
+    assert deterministic_tests(analysis, ["functional"]) == []
+    assert {
+        link["navigation_kind"] for link in links.values()
+    } == {"fragment", "script_controlled", "unknown_target"}
+    script_link = links["script"]
+    rejected = sanitize_tests(
+        [
+            {
+                "type": "functional",
+                "actions": [
+                    {"op": "goto", "url": analysis["url"]},
+                    {"op": "click", "element_id": script_link["element_id"]},
+                ],
+                "assertions": [
+                    {
+                        "op": "expect_url",
+                        "value": script_link["absolute_href"],
+                    }
+                ],
+            }
+        ],
+        analysis,
+        ["functional"],
+    )
+    assert rejected == []
 
 
 def test_sanitizer_deduplicates_repeated_actions_and_scenarios_across_titles():
@@ -1209,27 +1453,134 @@ def test_number_inputs_generate_valid_keyboard_and_evidence_based_clear_tests():
         depth="extended",
         max_tests=32,
     )
-    keyboard_test = next(test for test in tests if test["title"] == "Type numeric value for Amount")
-    clear_test = next(test for test in tests if test["title"] == "Clear numeric value for Amount")
-    assert keyboard_test["type"] == "functional"
-    assert any(action.get("op") == "type" for action in keyboard_test["actions"])
+    clear_test = next(
+        test for test in tests
+        if test["title"] == "Exercise numeric values and clear Amount"
+    )
+    assert clear_test["type"] == "functional"
+    assert [
+        action.get("value")
+        for action in clear_test["actions"]
+        if action.get("op") == "type"
+    ] == ["1"]
+    assert [
+        action.get("value")
+        for action in clear_test["actions"]
+        if action.get("op") == "fill"
+    ] == ["1", ""]
     assert any(
         assertion.get("op") == "expect_html5_valid"
         for assertion in clear_test["assertions"]
     )
 
-    code = render_playwright_code([keyboard_test, clear_test], analysis)
+    code = render_playwright_code([clear_test], analysis)
     namespace = {}
     exec(compile(code, "<trusted number template>", "exec"), namespace)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         page = browser.new_page()
         page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=fixture))
-        namespace[keyboard_test["function_name"]](page)
-        assert page.locator("#amount").input_value() == "1"
         namespace[clear_test["function_name"]](page)
         assert page.locator("#amount").input_value() == ""
         assert page.locator("#amount").evaluate("(input) => input.validity.valid")
+        browser.close()
+
+
+def test_unnamed_checkbox_and_numeric_input_use_unique_css_locators_in_browser():
+    from playwright.sync_api import sync_playwright
+
+    fixture = """
+    <input type="checkbox"> Unassociated checkbox text
+    <input type="number" min="-2" max="2" step="0.5">
+    """
+    analysis = parse_html(fixture, "https://fixture.invalid/unnamed-controls")
+    checkbox, number = analysis["elements"]
+    assert checkbox["label"] == ""
+    assert checkbox["locator"]["unique"] is True
+    assert number["locator"]["unique"] is True
+
+    tests = deterministic_tests(
+        analysis,
+        ["functional"],
+        depth="extended",
+        max_tests=16,
+    )
+    checkbox_test = next(
+        test for test in tests
+        if any(action.get("element_id") == checkbox["element_id"] for action in test["actions"])
+    )
+    number_test = next(
+        test for test in tests
+        if any(action.get("element_id") == number["element_id"] for action in test["actions"])
+    )
+    number_values = [
+        action["value"]
+        for action in number_test["actions"]
+        if action.get("op") == "fill" and action.get("value")
+    ]
+    assert any(value.startswith("-") for value in number_values)
+    assert any("." in value for value in number_values)
+
+    code = render_playwright_code([checkbox_test, number_test], analysis)
+    ast.parse(code)
+    namespace = {}
+    exec(compile(code, "<unnamed control fixture>", "exec"), namespace)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.route(
+            "**/*",
+            lambda route: route.fulfill(content_type="text/html", body=fixture),
+        )
+        namespace[checkbox_test["function_name"]](page)
+        assert not page.locator('input[type="checkbox"]').is_checked()
+        namespace[number_test["function_name"]](page)
+        assert page.locator('input[type="number"]').input_value() == ""
+        browser.close()
+
+
+def test_multi_select_scenario_exercises_all_enabled_options_in_browser():
+    from playwright.sync_api import sync_playwright
+
+    fixture = """
+    <label for="choices">Choices</label>
+    <select id="choices" multiple>
+      <option value="alpha">Alpha</option>
+      <option value="disabled" disabled>Disabled</option>
+      <option value="beta">Beta</option>
+      <option value="gamma">Gamma</option>
+    </select>
+    """
+    analysis = parse_html(fixture, "https://fixture.invalid/multi-select")
+    tests = deterministic_tests(
+        analysis,
+        ["functional"],
+        depth="extended",
+        max_tests=16,
+    )
+    test = next(
+        test for test in tests
+        if any(action.get("op") == "select_options" for action in test["actions"])
+    )
+    action = next(action for action in test["actions"] if action.get("op") == "select_options")
+    assert action["values"] == ["alpha", "beta", "gamma"]
+    code = render_playwright_code([test], analysis)
+    ast.parse(code)
+    namespace = {}
+    exec(compile(code, "<multi-select fixture>", "exec"), namespace)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.route(
+            "**/*",
+            lambda route: route.fulfill(content_type="text/html", body=fixture),
+        )
+        namespace[test["function_name"]](page)
+        selected = page.locator("#choices").evaluate(
+            "(select) => Array.from(select.selectedOptions, option => option.value)"
+        )
+        assert selected == ["alpha", "beta", "gamma"]
         browser.close()
 
 
@@ -1251,14 +1602,27 @@ def test_required_number_clear_is_negative_and_constrained_date_value_is_iso_val
         depth="extended",
         max_tests=32,
     )
-    number_clear = next(test for test in tests if test["title"] == "Clear numeric value for Amount")
-    date_test = next(test for test in tests if test["title"] == "Enter valid date for Arrival")
+    number_clear = next(
+        test for test in tests
+        if test["title"] == "Reject empty value for Amount"
+    )
+    date_id = next(
+        item["element_id"]
+        for item in analysis["elements"]
+        if item.get("html_id") == "arrival"
+    )
+    date_test = next(
+        test for test in tests
+        if test["type"] == "functional"
+        and any(
+            action.get("element_id") == date_id and action.get("value")
+            for action in test["actions"]
+        )
+    )
     date_value = next(
         action["value"]
         for action in date_test["actions"]
-        if action.get("element_id") == next(
-            item["element_id"] for item in analysis["elements"] if item.get("html_id") == "arrival"
-        )
+        if action.get("element_id") == date_id and action.get("value")
     )
 
     assert number_clear["type"] == "negative"
@@ -1274,11 +1638,7 @@ def test_required_number_clear_is_negative_and_constrained_date_value_is_iso_val
         for test in tests
         if test["type"] == "negative"
         and any(
-            action.get("element_id") == next(
-                item["element_id"]
-                for item in analysis["elements"]
-                if item.get("html_id") == "arrival"
-            )
+            action.get("element_id") == date_id
             and action.get("value") == "2025-03-04"
             for action in test["actions"]
         )
@@ -1332,7 +1692,8 @@ def test_unsupported_specialized_inputs_never_receive_generic_sample_text():
         for action in fills
     } == {"date"}
     assert all(
-        re.fullmatch(r"\d{4}-\d{2}-\d{2}", action["value"])
+        action["value"] == ""
+        or re.fullmatch(r"\d{4}-\d{2}-\d{2}", action["value"])
         for action in fills
     )
 
@@ -1365,6 +1726,91 @@ def test_uncheck_both_checkboxes_establishes_both_checked_states_first():
         ("expect_unchecked", first, 4),
         ("expect_unchecked", second, 5),
     ]
+
+
+def test_unnamed_checkbox_group_keeps_primary_controls_and_skips_image_only_navigation():
+    analysis = parse_html(
+        """
+        <nav><a href="https://github.com"><img src="fork.svg" alt="Fork me on GitHub"></a></nav>
+        <main><form><input type="checkbox"><input type="checkbox"></form></main>
+        """,
+        "https://example.test/checkboxes",
+    )
+    checkboxes = [item for item in analysis["elements"] if item["role"] == "checkbox"]
+    assert [item["locator"]["unique"] for item in checkboxes] == [True, True]
+    assert checkboxes[0]["locator"]["css"] != checkboxes[1]["locator"]["css"]
+
+    tests = deterministic_tests(analysis, ["functional"], depth="comprehensive", max_tests=96)
+    checkbox_ids = {item["element_id"] for item in checkboxes}
+    covered = {
+        action["element_id"]
+        for test in tests
+        for action in test["actions"]
+        if action.get("element_id") in checkbox_ids
+    }
+    assert covered == checkbox_ids
+    assert not any(
+        action.get("op") == "click"
+        and analysis["elements"][0]["element_id"] == action.get("element_id")
+        for test in tests
+        for action in test["actions"]
+    )
+
+
+def test_native_constraints_are_generated_without_form_membership():
+    analysis = parse_html(
+        """
+        <input id="email" type="email" required>
+        <input id="url" type="url">
+        <input id="number" type="number" min="1" max="5" step="2">
+        <input id="code" pattern="[A-Z]{3}" minlength="3">
+        """,
+        "https://example.test/inputs",
+    )
+    tests = deterministic_tests(
+        analysis,
+        ["functional", "negative"],
+        depth="comprehensive",
+        max_tests=96,
+    )
+    invalid_values = {
+        action.get("value")
+        for test in tests
+        if test["type"] == "negative"
+        for action in test["actions"]
+        if action.get("op") == "fill"
+    }
+    assert {"", "not-an-email", "not-a-url", "0", "6"}.issubset(invalid_values)
+    assert any(
+        test["type"] == "functional"
+        and any(action.get("value") == "" for action in test["actions"])
+        for test in tests
+    )
+
+
+def test_invalid_ai_email_requires_invalidity_assertion():
+    analysis = parse_html(
+        '<label for="email">Email</label><input id="email" type="email">',
+        "https://example.test/email",
+    )
+    email_id = analysis["elements"][0]["element_id"]
+    accepted = sanitize_tests(
+        [
+            {
+                "type": "functional",
+                "actions": [
+                    {"op": "goto", "url": analysis["url"]},
+                    {"op": "fill", "element_id": email_id, "value": "invalid-email"},
+                ],
+                "assertions": [
+                    {"op": "expect_value", "element_id": email_id, "value": "invalid-email"}
+                ],
+            }
+        ],
+        analysis,
+        ["functional", "negative"],
+    )
+    assert accepted == []
 
 
 def test_sanitizer_remaps_assertion_stage_when_it_establishes_checkbox_precondition():
@@ -1438,8 +1884,9 @@ def test_unconfigured_login_template_keeps_field_checks_and_defers_submission():
     assert "Manual configuration required before submission" in cleaned[0]["steps"][-1]
     code = render_playwright_code(cleaned, analysis)
 
-    assert "page.goto(TARGET_URL)" in code
-    assert code.index("page.goto(TARGET_URL)") < code.index(".fill(qa_username)")
+    navigation = 'page.goto(TARGET_URL, wait_until="domcontentloaded")'
+    assert navigation in code
+    assert code.index(navigation) < code.index(".fill(qa_username)")
     assert code.index(".fill(qa_password)") < code.index(
         "Post-submit destination or server response"
     )
@@ -1525,7 +1972,7 @@ def test_dynamic_standalone_button_is_not_misclassified_as_form_submission():
                 "title": "Add element",
                 "actions": [{"op": "click", "element_id": button_id}],
                 "assertions": [
-                    {"op": "expect_visible", "element_id": button_id}
+                    {"op": "expect_attached", "element_id": button_id}
                 ],
             }
         ],
@@ -1623,7 +2070,8 @@ def test_diverse_controls_are_prioritized_before_repeated_checkbox_variations():
         for action in test["actions"]
     )
     assert any(
-        test["title"] == "Check both checkboxes"
+        any(action.get("op") in {"check", "uncheck"} for action in test["actions"])
+        and any(assertion.get("op") == "expect_checked" for assertion in test["assertions"])
         for test in tests
     )
     assert len({test["title"] for test in tests}) == len(tests)
@@ -1682,7 +2130,7 @@ def test_generated_input_types_and_file_selection_run_on_local_fixture():
             namespace[test["function_name"]](page)
             action = next(
                 action
-                for action in test["actions"]
+                for action in reversed(test["actions"])
                 if action.get("op") in {"fill", "set_file"}
             )
             element = catalog[action["element_id"]]

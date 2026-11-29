@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
@@ -13,7 +14,7 @@ from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
 from urllib3.util.connection import create_connection
-from bs4 import BeautifulSoup, Comment, Tag
+from bs4 import BeautifulSoup, NavigableString, Tag
 
 MAX_HTML_BYTES = 2 * 1024 * 1024
 MAX_URL_LENGTH = 2048
@@ -141,6 +142,7 @@ def analyze_website(url: str) -> dict[str, Any]:
 
 def parse_html(html: str, page_url: str) -> dict[str, Any]:
     soup = BeautifulSoup(html, "html.parser")
+    hidden_evidence = _hidden_element_evidence(soup)
     for tag in soup(["script", "style", "noscript", "template"]):
         tag.decompose()
 
@@ -152,7 +154,9 @@ def parse_html(html: str, page_url: str) -> dict[str, Any]:
     controls: list[tuple[int, dict[str, Any]]] = []
     links: list[tuple[int, dict[str, Any]]] = []
     for dom_idx, tag in enumerate(soup.find_all(["input", "textarea", "select", "button", "a"])):
-        extracted = _extract_element(tag, soup, page_url, form_nodes)
+        extracted = _extract_element(
+            tag, soup, page_url, form_nodes, hidden_evidence
+        )
         if not extracted:
             continue
         if extracted["role"] == "link":
@@ -199,7 +203,99 @@ def parse_html(html: str, page_url: str) -> dict[str, Any]:
         "selectors": list(dict.fromkeys(selectors)),
         "instructions": instructions,
         "visible_text": visible_text,
+        "visibility_limitations": (
+            "Visibility is inferred from static markup and simple embedded CSS, not runtime "
+            "verification. External stylesheets, responsive conditions, and JavaScript state "
+            "may change it."
+        ),
     }
+
+
+def _hidden_element_evidence(soup: BeautifulSoup) -> dict[int, list[str]]:
+    evidence: dict[int, list[str]] = {}
+    for style in soup.find_all("style"):
+        css = re.sub(r"/\*.*?\*/", "", style.get_text(" "), flags=re.DOTALL)
+        for selector_text, body in _top_level_css_rules(css):
+            declarations = {}
+            for declaration in body.split(";"):
+                name, separator, value = declaration.partition(":")
+                if separator:
+                    declarations[name.strip().lower()] = value.strip().lower()
+            if not (
+                declarations.get("display", "").split("!")[0].strip() == "none"
+                or declarations.get("visibility", "").split("!")[0].strip()
+                in {"hidden", "collapse"}
+            ):
+                continue
+            for selector in selector_text.split(","):
+                selector = selector.strip()
+                if not selector or selector.startswith("@"):
+                    continue
+                for node in _select(soup, selector):
+                    evidence.setdefault(id(node), []).append(
+                        f"embedded CSS hides selector {selector}"
+                    )
+
+    interactive_tags = ["input", "textarea", "select", "button", "a"]
+    for tag in soup.find_all(interactive_tags):
+        reasons: list[str] = []
+        current = tag
+        while current is not None and isinstance(current, Tag):
+            style = str(current.get("style") or "").lower()
+            declarations = {}
+            for declaration in style.split(";"):
+                name, separator, value = declaration.partition(":")
+                if separator:
+                    declarations[name.strip()] = value.split("!", 1)[0].strip()
+            if current.has_attr("hidden"):
+                reasons.append("hidden attribute")
+            if str(current.get("aria-hidden") or "").lower() == "true":
+                reasons.append("aria-hidden=true")
+            if declarations.get("display") == "none":
+                reasons.append("inline display:none")
+            if declarations.get("visibility") in {"hidden", "collapse"}:
+                reasons.append("inline visibility:hidden")
+            if id(current) in evidence:
+                reasons.extend(evidence[id(current)])
+            if current.name == "dialog" and not current.has_attr("open"):
+                reasons.append("closed dialog")
+            if current.name == "details" and not current.has_attr("open"):
+                inside_summary = any(
+                    ancestor.name == "summary"
+                    and ancestor.find_parent("details") is current
+                    for ancestor in [tag, *tag.parents]
+                    if isinstance(ancestor, Tag)
+                )
+                if not inside_summary:
+                    reasons.append("collapsed details")
+            current = current.parent if isinstance(current.parent, Tag) else None
+        if reasons:
+            evidence[id(tag)] = list(dict.fromkeys(reasons))
+    return evidence
+
+
+def _top_level_css_rules(css: str) -> list[tuple[str, str]]:
+    rules = []
+    cursor = 0
+    while cursor < len(css):
+        opening = css.find("{", cursor)
+        if opening < 0:
+            break
+        selector = css[cursor:opening].strip()
+        depth = 1
+        closing = opening + 1
+        while closing < len(css) and depth:
+            if css[closing] == "{":
+                depth += 1
+            elif css[closing] == "}":
+                depth -= 1
+            closing += 1
+        if depth:
+            break
+        if selector and not selector.startswith("@"):
+            rules.append((selector, css[opening + 1 : closing - 1]))
+        cursor = closing
+    return rules
 
 
 def catalog_by_id(analysis: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -447,6 +543,7 @@ def _extract_element(
     soup: BeautifulSoup,
     page_url: str,
     form_nodes: list[Tag],
+    hidden_evidence: dict[int, list[str]],
 ) -> dict[str, Any] | None:
     if tag.name == "input" and (tag.get("type") or "text").lower() in SKIP_INPUT_TYPES:
         return None
@@ -454,16 +551,28 @@ def _extract_element(
         return None
     if tag.name == "a":
         href = (tag.get("href") or "").strip()
-        if not href or href.lower().startswith(("javascript:", "mailto:", "tel:")):
+        if not href:
             return None
 
     field_type = _field_type(tag)
     role = _role_for(tag, field_type)
     form = tag.find_parent("form")
     form_index = form_nodes.index(form) if form in form_nodes else None
-    label = _label_for(tag, soup, role)
+    label = _label_for(tag, soup)
     locator = unique_locator(tag, soup)
     validation = _validation_attrs(tag)
+    visibility_state = (
+        "initially_hidden"
+        if id(tag) in hidden_evidence
+        else "predicted_visible"
+        if _explicit_inline_visibility(tag)
+        else "unknown"
+    )
+    visibility_evidence = list(hidden_evidence.get(id(tag), []))
+    if visibility_state == "predicted_visible":
+        visibility_evidence.append(
+            "inline display and visibility are explicitly enabled; runtime changes remain possible"
+        )
     item: dict[str, Any] = {
         "tag": tag.name,
         "type": field_type,
@@ -471,6 +580,11 @@ def _extract_element(
         "name": _clean_text(tag.get("name") or "", 80),
         "html_id": _clean_text(tag.get("id") or "", 80),
         "label": label,
+        "accessible_name": (
+            label
+            or (_stable_text(tag) if role in {"button", "link"} else "")
+        ),
+        "description": _description_for(tag, soup),
         "placeholder": _clean_text(tag.get("placeholder") or "", 80),
         "autocomplete": _clean_text(tag.get("autocomplete") or "", 40),
         "locator": locator,
@@ -480,6 +594,11 @@ def _extract_element(
         "validation": validation,
         "form_html_id": _clean_text((form.get("id") if form else "") or "", 80),
         "form_index": form_index,
+        "accessibility": {
+            "initial_state": visibility_state,
+            "evidence": visibility_evidence,
+            "prerequisite_actions": [],
+        },
     }
     event_handlers = sorted(
         str(attribute)[2:].lower()
@@ -515,18 +634,170 @@ def _extract_element(
         selected = next((opt["value"] for opt in item["options"] if opt.get("selected")), "")
         item["selected"] = selected
     elif role == "button":
-        item["text"] = _control_text(tag)
+        item["text"] = _stable_text(tag)
+        item["stable_text"] = _stable_text(tag)
         item["button_type"] = (tag.get("type") or "submit").lower()
     elif role == "file":
         item["accept"] = _clean_text(str(tag.get("accept") or ""), 120)
     elif role == "link":
         href = (tag.get("href") or "").strip()
-        item["text"] = _clean_text(tag.get_text(" ", strip=True), 80)
+        item["text"] = _stable_text(tag)
+        item["stable_text"] = _stable_text(tag)
         item["href"] = _clean_text(href, 300)
-        item["absolute_href"] = _clean_text(urljoin(page_url, href), 300)
+        item["has_href"] = tag.has_attr("href")
+        item["absolute_href"] = _clean_text(
+            _normalize_link_url(urljoin(page_url, href)),
+            300,
+        )
+        if href.startswith("#"):
+            fragment = urlparse(href).fragment
+            item["fragment_target_exists"] = bool(
+                fragment
+                and (
+                    soup.find(id=fragment)
+                    or soup.find(attrs={"name": fragment})
+                )
+            )
+        if tag.has_attr("target"):
+            item["target"] = _clean_text(tag.get("target") or "", 80)
+        if tag.has_attr("download"):
+            item["download"] = _clean_text(tag.get("download") or "", 80)
+        item["navigation_kind"] = _link_navigation_kind(item, page_url)
     else:
         item["value"] = _clean_text(tag.get("value") or "", 80)
     return item
+
+
+def _explicit_inline_visibility(tag: Tag) -> bool:
+    declarations = {}
+    for declaration in str(tag.get("style") or "").split(";"):
+        name, separator, value = declaration.partition(":")
+        if separator:
+            declarations[name.strip().lower()] = value.strip().lower()
+    display = declarations.get("display", "")
+    visibility = declarations.get("visibility", "")
+    return (
+        display.endswith("!important")
+        and display.removesuffix("!important").strip() not in {"", "none"}
+        and visibility.endswith("!important")
+        and visibility.removesuffix("!important").strip() == "visible"
+        and id(tag) not in _hidden_ancestor_evidence(tag)
+    )
+
+
+def _hidden_ancestor_evidence(tag: Tag) -> list[str]:
+    reasons = []
+    current = tag.parent if isinstance(tag.parent, Tag) else None
+    while isinstance(current, Tag):
+        declarations = {}
+        for declaration in str(current.get("style") or "").split(";"):
+            name, separator, value = declaration.partition(":")
+            if separator:
+                declarations[name.strip().lower()] = value.split("!", 1)[0].strip().lower()
+        if (
+            current.has_attr("hidden")
+            or str(current.get("aria-hidden") or "").lower() == "true"
+            or declarations.get("display") == "none"
+            or declarations.get("visibility") in {"hidden", "collapse"}
+            or (current.name == "dialog" and not current.has_attr("open"))
+        ):
+            reasons.append("hidden ancestor")
+        current = current.parent if isinstance(current.parent, Tag) else None
+    return reasons
+
+
+def _stable_text(tag: Tag) -> str:
+    parts: list[str] = []
+    volatile = re.compile(
+        r"(?:views?|likes?|comments?|count|counter|timestamp|badge|price|rating|score|icon)",
+        re.IGNORECASE,
+    )
+
+    def visit(node: Tag) -> None:
+        for child in node.children:
+            if isinstance(child, NavigableString):
+                parts.append(str(child))
+            elif isinstance(child, Tag):
+                marker = " ".join(
+                    [
+                        str(child.get("id") or ""),
+                        " ".join(str(value) for value in (child.get("class") or [])),
+                        " ".join(str(key) for key in child.attrs if key.startswith("data-")),
+                    ]
+                )
+                text = child.get_text(" ", strip=True)
+                if (
+                    str(child.get("aria-hidden") or "").lower() == "true"
+                    or volatile.search(marker)
+                    or (
+                        child.name in {"span", "small", "time"}
+                        and re.fullmatch(r"\d+(?:[.,]\d+)?(?:[kmb])?\+?", text, re.I)
+                    )
+                ):
+                    continue
+                visit(child)
+
+    visit(tag)
+    return _clean_text(" ".join(parts), 300)
+
+
+def _link_navigation_kind(link: dict[str, Any], page_url: str) -> str:
+    if "click" in (link.get("event_handlers") or []):
+        return "script_controlled"
+    if not link.get("has_href"):
+        return "no_destination"
+    href = str(link.get("href") or "").strip()
+    if href.lower().startswith("javascript:"):
+        return "script_controlled"
+    destination = urlparse(urljoin(page_url, href))
+    if destination.scheme.lower() not in {"http", "https"} or not destination.netloc:
+        return "unsupported_scheme"
+    current = urlparse(page_url)
+    if "download" in link:
+        return (
+            "download"
+            if destination.scheme.lower() == current.scheme.lower()
+            and destination.netloc.lower() == current.netloc.lower()
+            else "unknown_download"
+        )
+    target = str(link.get("target") or "").strip().lower()
+    if target == "_blank":
+        return "new_context"
+    if target not in {"", "_self"}:
+        return "unknown_target"
+    if href.startswith("#"):
+        return "fragment"
+    if (
+        destination.scheme.lower() == current.scheme.lower()
+        and destination.netloc.lower() == current.netloc.lower()
+    ):
+        return "same_tab"
+    return "external"
+
+
+def link_has_actionability_evidence(link: dict[str, Any]) -> bool:
+    """Return whether static markup provides a usable textual link target."""
+    return bool(
+        str(link.get("text") or "").strip()
+        or str(link.get("label") or "").strip()
+        or str(link.get("accessible_name") or "").strip()
+    )
+
+
+def _normalize_link_url(url: str) -> str:
+    parsed = urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        return url
+    return urlunparse(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path or "/",
+            parsed.params,
+            parsed.query,
+            parsed.fragment,
+        )
+    )
 
 
 def unique_locator(tag: Tag, soup: BeautifulSoup) -> dict[str, Any]:
@@ -552,32 +823,43 @@ def unique_locator(tag: Tag, soup: BeautifulSoup) -> dict[str, Any]:
             ("name_value", f'{tag.name}[name="{_escape_attr(str(name))}"][value="{_escape_attr(str(value))}"]')
         )
     if name:
+        if type_attr:
+            candidates.append(
+                (
+                    "name_type",
+                    f'{tag.name}[name="{_escape_attr(str(name))}"][type="{_escape_attr(type_attr)}"]',
+                )
+            )
         candidates.append(("name", f'{tag.name}[name="{_escape_attr(str(name))}"]'))
 
     aria_label = tag.get("aria-label")
     if aria_label:
         candidates.append(("aria_label", f'{tag.name}[aria-label="{_escape_attr(str(aria_label))}"]'))
 
+    placeholder = tag.get("placeholder")
+    if placeholder:
+        candidates.append(
+            ("placeholder", f'{tag.name}[placeholder="{_escape_attr(str(placeholder))}"]')
+        )
+
+    list_id = tag.get("list")
+    if list_id:
+        candidates.append(
+            ("list", f'{tag.name}[list="{_escape_attr(str(list_id))}"]')
+        )
+
     if tag.name == "a":
         href = (tag.get("href") or "").strip()
-        if href and len(href) <= 80 and '"' not in href and "\n" not in href:
-            candidates.append(("href", f'a[href="{_escape_attr(href)}"]'))
+        if href and len(href) <= 300 and "\n" not in href:
+            candidates.append(
+                ("href", f'a[href="{_escape_attr(href)}"]')
+            )
 
     if type_attr:
         candidates.append(("type", f'{tag.name}[type="{_escape_attr(type_attr)}"]'))
 
-    anchored_path = _css_path(tag, soup)
-    if anchored_path:
-        candidates.append(("css_path", anchored_path))
-    candidates.append(("tag", tag.name))
-
-    chosen_strategy = "tag"
-    chosen_css = tag.name
-    best_matches: list[Tag] = []
     for strategy, css in candidates:
         found = _select(soup, css)
-        if tag not in found:
-            continue
         if len(found) == 1 and found[0] is tag:
             return {
                 "css": css,
@@ -585,18 +867,66 @@ def unique_locator(tag: Tag, soup: BeautifulSoup) -> dict[str, Any]:
                 "unique": True,
                 "strategy": strategy,
             }
-        if not best_matches or len(found) < len(best_matches):
-            chosen_strategy = strategy
-            chosen_css = css
-            best_matches = found
 
-    index = best_matches.index(tag) if tag in best_matches else 0
+    stable_candidates = [
+        (strategy, css)
+        for strategy, css in candidates
+        if strategy not in {"id", "id_attr", "testid"}
+    ]
+    for scope in _stable_scope_selectors(tag, soup):
+        for strategy, css in stable_candidates:
+            scoped_css = f"{scope} {css}"
+            found = _select(soup, scoped_css)
+            if len(found) == 1 and found[0] is tag:
+                return {
+                    "css": scoped_css,
+                    "index": 0,
+                    "unique": True,
+                    "strategy": f"scoped_{strategy}",
+                }
+
+    anchored_path = _css_path(tag, soup)
+    if anchored_path:
+        found = _select(soup, anchored_path)
+        if len(found) == 1 and found[0] is tag:
+            return {
+                "css": anchored_path,
+                "index": 0,
+                "unique": True,
+                "strategy": "scoped_structural" if ":nth-" in anchored_path else "structural",
+            }
+
     return {
-        "css": chosen_css,
-        "index": index,
+        "css": anchored_path or tag.name,
+        "index": 0,
         "unique": False,
-        "strategy": f"{chosen_strategy}_indexed",
+        "strategy": "unreliable",
     }
+
+
+def _stable_scope_selectors(tag: Tag, soup: BeautifulSoup) -> list[str]:
+    scopes: list[str] = []
+    current = tag.parent
+    while isinstance(current, Tag):
+        identifier = current.get("id")
+        if identifier and _count_ids(soup, str(identifier)) == 1:
+            if _is_safe_identifier(str(identifier)):
+                scopes.append(f"#{identifier}")
+            else:
+                scopes.append(
+                    f'{current.name}[id="{_escape_attr(str(identifier))}"]'
+                )
+        for attr in ("data-testid", "data-test", "data-cy", "data-qa"):
+            testid = current.get(attr)
+            if testid:
+                scopes.append(
+                    f'{current.name}[{attr}="{_escape_attr(str(testid))}"]'
+                )
+                break
+        if current.name in {"header", "nav", "main", "footer", "aside", "form"}:
+            scopes.append(current.name)
+        current = current.parent if isinstance(current.parent, Tag) else None
+    return list(dict.fromkeys(scopes))
 
 
 def _select(soup: BeautifulSoup, css: str) -> list[Tag]:
@@ -625,11 +955,17 @@ def _css_path(tag: Tag, soup: BeautifulSoup | None = None) -> str:
         if not isinstance(parent, Tag):
             parts.append(current.name)
             break
+        if parent.name == "[document]":
+            parts.append(current.name)
+            break
         same = [child for child in parent.find_all(current.name, recursive=False)]
         if len(same) == 1:
             parts.append(current.name)
         else:
-            parts.append(f"{current.name}:nth-of-type({same.index(current) + 1})")
+            position = next(
+                index for index, child in enumerate(same, start=1) if child is current
+            )
+            parts.append(f"{current.name}:nth-of-type({position})")
         if current.name in {"html", "body"}:
             break
         current = parent
@@ -832,46 +1168,43 @@ def _validation_attrs(field: Tag) -> dict[str, Any]:
     return data
 
 
-def _label_for(field: Tag, root: Tag | BeautifulSoup, role: str = "") -> str:
+def _label_for(field: Tag, root: Tag | BeautifulSoup) -> str:
     field_id = field.get("id")
     if field_id and hasattr(root, "find"):
         label = root.find("label", attrs={"for": field_id})
         if label:
-            return _clean_text(label.get_text(" ", strip=True), 80)
+            return _stable_text(label)
 
     parent_label = field.find_parent("label")
     if parent_label:
-        return _clean_text(parent_label.get_text(" ", strip=True), 80)
+        return _stable_text(parent_label)
 
-    for aria_attr in ("aria-labelledby", "aria-describedby"):
-        ref_id = field.get(aria_attr)
-        if ref_id and hasattr(root, "find"):
-            parts: list[str] = []
-            for token in str(ref_id).split():
-                ref = root.find(id=token)
-                if ref:
-                    txt = _clean_text(ref.get_text(" ", strip=True), 80)
-                    if txt:
-                        parts.append(txt)
-            if parts:
-                return _clean_text(" ".join(parts), 80)
+    ref_id = field.get("aria-labelledby")
+    if ref_id and hasattr(root, "find"):
+        parts = [
+            _stable_text(ref)
+            for token in str(ref_id).split()
+            if (ref := root.find(id=token)) is not None
+        ]
+        return _clean_text(" ".join(part for part in parts if part), 500)
 
-    explicit = field.get("aria-label") or field.get("placeholder") or field.get("title") or field.get("name")
+    explicit = field.get("aria-label")
     if explicit:
-        return _clean_text(str(explicit), 80)
+        return _clean_text(str(explicit), 500)
 
-    if role in {"checkbox", "radio"}:
-        for sib in (field.next_sibling, field.previous_sibling):
-            if sib is not None and not isinstance(sib, (Tag, Comment)):
-                text = _clean_text(str(sib), 60)
-                if text:
-                    return text
     return ""
 
 
-def _control_text(tag: Tag) -> str:
-    text = _clean_text(tag.get_text(" ", strip=True), 80)
-    return text or _clean_text(tag.get("value") or tag.get("aria-label") or tag.get("title") or "", 80)
+def _description_for(field: Tag, root: Tag | BeautifulSoup) -> str:
+    ref_ids = field.get("aria-describedby")
+    if not ref_ids or not hasattr(root, "find"):
+        return ""
+    parts = [
+        _stable_text(ref)
+        for token in str(ref_ids).split()
+        if (ref := root.find(id=token)) is not None
+    ]
+    return _clean_text(" ".join(part for part in parts if part), 160)
 
 
 def _is_safe_identifier(value: str) -> bool:

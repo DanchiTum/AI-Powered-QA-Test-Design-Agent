@@ -289,16 +289,17 @@ def test_generate_succeeds_with_only_url_and_selected_test_types(client):
                         {
                             "id": "TC-001",
                             "type": "functional",
-                            "title": "Login form is visible",
-                            "description": "Evidence-based visibility check",
-                            "steps": ["Open the page", "Look at the form"],
-                            "expected_result": "Username and password fields are visible",
+                            "title": "Enter a username",
+                            "description": "Enters a sample value and verifies the page title.",
+                            "steps": ["Open the page", "Fill the username field"],
+                            "expected_result": "The page title is Login Lab and the username value is sample_input.",
                             "actions": [
                                 {"op": "goto", "url": "https://example.com/login"},
+                                {"op": "fill", "element_id": username_id, "value": "sample_input"},
                             ],
                             "assertions": [
                                 {"op": "expect_title", "text": "Login Lab"},
-                                {"op": "expect_visible", "element_id": username_id},
+                                {"op": "expect_value", "element_id": username_id, "value": "sample_input"},
                             ],
                         }
                     ]
@@ -332,7 +333,9 @@ def test_generate_succeeds_with_only_url_and_selected_test_types(client):
     assert "origin" in payload["tests"][0]
     assert "summary" in payload
     assert payload["summary"]["accepted_ai_scenarios"] >= 1
-    assert payload["code"].index("page.goto(TARGET_URL)") < payload["code"].index(
+    assert payload["code"].index(
+        'page.goto(TARGET_URL, wait_until="domcontentloaded")'
+    ) < payload["code"].index(
         "expect(page).to_have_title"
     )
     assert post.call_args.kwargs["proxies"] == {"http": None, "https": None}

@@ -60,7 +60,7 @@ _generation_requests: dict[str, deque[float]] = defaultdict(deque)
 
 ALLOWED_TEST_TYPES = {"functional", "negative"}
 ALLOWED_GENERATION_MODES = {"ai_only", "hybrid", "rule_based_only"}
-ALLOWED_DEPTHS = {"quick", "standard", "extended"}
+ALLOWED_DEPTHS = {"quick", "standard", "extended", "comprehensive"}
 HTTP_BY_CODE = {
     "invalid_url": 400,
     "unsafe_url": 400,
@@ -157,10 +157,10 @@ def generate():
             "invalid_generation_mode",
             400,
         )
-    depth = data.get("depth", "standard")
+    depth = data.get("depth", "comprehensive")
     if not isinstance(depth, str) or depth.strip().lower() not in ALLOWED_DEPTHS:
         return _error(
-            "Generation depth must be quick, standard, or extended.",
+            "Generation depth must be quick, standard, extended, or comprehensive.",
             "invalid_depth",
             400,
         )

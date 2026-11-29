@@ -1,4 +1,5 @@
 from unittest.mock import MagicMock, patch
+from pathlib import Path
 
 import pytest
 import requests
@@ -27,6 +28,160 @@ def test_parse_html_extracts_forms_and_selectors():
     assert required["validation"]["required"] is True
     email = [field for field in data["forms"][0]["inputs"] if field["name"] == "email"][0]
     assert email["validation"]["type"] == "email"
+
+
+def test_link_navigation_metadata_preserves_attributes_and_normalizes_root_urls():
+    analysis = parse_html(
+        """
+        <a id="root" href="https://other.example">Root</a>
+        <a id="popup" href="/popup" target="_blank">Popup</a>
+        <a id="download" href="/file" download="report.txt">Download</a>
+        <a id="remote-download" href="https://other.example/file" download>Remote</a>
+        <a id="fragment" href="#target">Fragment</a>
+        <div id="target"></div>
+        <a id="script" href="javascript:openPage()">Script</a>
+        """,
+        "https://example.com/page",
+    )
+    links = {item["html_id"]: item for item in analysis["elements"]}
+
+    assert links["root"]["absolute_href"] == "https://other.example/"
+    assert links["root"]["navigation_kind"] == "external"
+    assert links["popup"]["target"] == "_blank"
+    assert links["popup"]["navigation_kind"] == "new_context"
+    assert links["download"]["download"] == "report.txt"
+    assert links["download"]["navigation_kind"] == "download"
+    assert links["remote-download"]["navigation_kind"] == "unknown_download"
+    assert links["fragment"]["fragment_target_exists"] is True
+    assert links["fragment"]["navigation_kind"] == "fragment"
+    assert links["script"]["navigation_kind"] == "script_controlled"
+
+
+def test_fragment_controls_get_reliable_structural_and_datalist_locators():
+    analysis = parse_html(
+        """
+        <select><option value="one">One</option><option value="two">Two</option></select>
+        <input list="cities">
+        <datalist id="cities"><option value="Rome"></datalist>
+        """,
+        "https://example.com/controls",
+    )
+    select, datalist_input = analysis["elements"]
+
+    assert select["locator"]["unique"] is True
+    assert select["locator"]["css"] == "select"
+    assert datalist_input["locator"]["unique"] is True
+    assert datalist_input["locator"]["css"] == 'input[list="cities"]'
+    assert datalist_input["datalist_options"] == ["Rome"]
+
+
+def test_static_visibility_distinguishes_hidden_evidence_from_unknown_runtime_state():
+    analysis = parse_html(
+        """
+        <style>#css-hidden { display: none; }</style>
+        <div hidden><input id="hidden-parent" type="text"></div>
+        <input id="attribute-hidden" type="text" hidden>
+        <input id="inline-hidden" type="text" style="visibility:hidden">
+        <input id="css-hidden" type="text">
+        <input id="unknown" type="text">
+        <input id="explicit-visible" type="text"
+               style="display:block!important;visibility:visible!important">
+        """,
+        "https://example.com/visibility",
+    )
+    controls = {item["html_id"]: item for item in analysis["elements"]}
+
+    for element_id in (
+        "hidden-parent",
+        "attribute-hidden",
+        "inline-hidden",
+        "css-hidden",
+    ):
+        assert controls[element_id]["accessibility"]["initial_state"] == "initially_hidden"
+    assert controls["unknown"]["accessibility"]["initial_state"] == "unknown"
+    assert (
+        controls["explicit-visible"]["accessibility"]["initial_state"]
+        == "predicted_visible"
+    )
+    assert "runtime changes remain possible" in " ".join(
+        controls["explicit-visible"]["accessibility"]["evidence"]
+    )
+    assert "runtime" in analysis["visibility_limitations"].lower()
+
+
+def test_external_and_responsive_styles_remain_unknown_without_browser_analysis():
+    fixture_dir = Path(__file__).parent / "fixtures"
+    for filename, element_id in (
+        ("visibility_external_styles.html", "externally-hidden"),
+        ("visibility_responsive.html", "responsive-control"),
+    ):
+        analysis = parse_html(
+            (fixture_dir / filename).read_text(encoding="utf-8"),
+            "https://example.com/visibility",
+        )
+        element = next(
+            item for item in analysis["elements"]
+            if item.get("html_id") == element_id
+        )
+        assert element["accessibility"]["initial_state"] == "unknown"
+
+
+def test_accessible_names_exclude_unassociated_text_icons_and_descriptions():
+    analysis = parse_html(
+        """
+        <label for="agree">
+          <span class="icon" aria-hidden="true">decorative star</span> Agree
+          <span class="views">520</span>
+        </label>
+        <input id="agree" type="checkbox">
+        <input id="unnamed" type="checkbox"> Unassociated nearby text
+        <span id="hint">Use a short identifier</span>
+        <input id="described" aria-describedby="hint">
+        """,
+        "https://example.com/accessible-names",
+    )
+    elements = {item.get("html_id"): item for item in analysis["elements"]}
+
+    assert elements["agree"]["accessible_name"] == "Agree"
+    assert elements["agree"]["label"] == "Agree"
+    assert elements["unnamed"]["accessible_name"] == ""
+    assert elements["unnamed"]["label"] == ""
+    assert elements["described"]["accessible_name"] == ""
+    assert elements["described"]["description"] == "Use a short identifier"
+
+
+def test_long_unicode_accessible_name_and_unique_unnamed_numeric_locator_are_preserved():
+    long_label = "Перевірка введення " + ("докладна назва " * 12)
+    analysis = parse_html(
+        f"""
+        <label for="long-name">{long_label}</label>
+        <input id="long-name" type="text">
+        <input type="number">
+        """,
+        "https://example.com/controls",
+    )
+    named, numeric = analysis["elements"]
+
+    assert named["accessible_name"] == long_label.strip()
+    assert named["locator"]["unique"] is True
+    assert numeric["locator"]["unique"] is True
+    assert numeric["locator"]["css"] == 'input[type="number"]'
+
+
+def test_repeated_hrefs_use_stable_container_scopes_when_available():
+    analysis = parse_html(
+        """
+        <section id="first-card"><a href="/detail">First item</a></section>
+        <section id="second-card"><a href="/detail">Second item</a></section>
+        """,
+        "https://example.com/cards",
+    )
+    first, second = analysis["links"]
+
+    assert first["locator"]["unique"] is True
+    assert second["locator"]["unique"] is True
+    assert first["locator"]["css"] == '#first-card a[href="/detail"]'
+    assert second["locator"]["css"] == '#second-card a[href="/detail"]'
 
 
 def test_parse_html_records_file_datalist_and_handler_names_without_script_code():

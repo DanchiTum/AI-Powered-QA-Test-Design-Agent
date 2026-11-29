@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Complex Coverage Fixture</title>
+  <style>
+    .initially-hidden { display: none; }
+    .visually-hidden { visibility: hidden; }
+  </style>
+</head>
+<body>
+  <form id="profile">
+    <label for="profile-name">Name</label>
+    <input id="profile-name" name="name" type="text" required minlength="2" maxlength="5">
+    <label for="profile-email">Email</label>
+    <input id="profile-email" name="email" type="email" required>
+    <label for="profile-count">Count</label>
+    <input id="profile-count" name="count" type="number" min="2" max="8" step="2">
+    <label><input id="consent" type="checkbox" required> Consent</label>
+    <button type="submit">Save profile</button>
+  </form>
+
+  <form id="preferences">
+    <label for="preference">Preference</label>
+    <select id="preference" name="preference" required>
+      <option value="">Choose one</option>
+      <option value="light">Light</option>
+      <option value="dark">Dark</option>
+    </select>
+    <label><input id="delivery-one" type="radio" name="delivery" value="email" required> Email</label>
+    <label><input id="delivery-two" type="radio" name="delivery" value="phone"> Phone</label>
+    <button type="submit">Save preferences</button>
+  </form>
+
+  <label for="topics">Topics</label>
+  <select id="topics" multiple>
+    <option value="accessibility">Accessibility</option>
+    <option value="forms">Forms</option>
+  </select>
+
+  <details id="extra-details">
+    <summary>Additional details</summary>
+    <label for="extra-note">Additional note</label>
+    <input id="extra-note" type="text">
+  </details>
+
+  <div id="hidden-parent" class="initially-hidden">
+    <label for="hidden-field">Hidden field</label>
+    <input id="hidden-field" type="text">
+  </div>
+  <div class="visually-hidden">
+    <label for="invisible-field">Invisible field</label>
+    <input id="invisible-field" type="text">
+  </div>
+  <dialog id="inactive-dialog">
+    <label for="dialog-field">Dialog field</label>
+    <input id="dialog-field" type="text">
+  </dialog>
+
+  <a id="local-next" href="/next">Next page</a>
+  <a id="outside-link" href="https://outside.example.test/">External page</a>
+</body>
+</html>

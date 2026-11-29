@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Control Coverage Fixture</title></head>
+<body>
+  <form>
+    <label for="plain-text">Text</label><input id="plain-text" type="text">
+    <label for="find">Search</label><input id="find" type="search">
+    <label for="email">Email</label><input id="email" type="email">
+    <label for="password">Password</label><input id="password" type="password">
+    <label for="phone">Telephone</label><input id="phone" type="tel">
+    <label for="website">Website</label><input id="website" type="url">
+    <label for="amount">Amount</label><input id="amount" type="number" min="1" max="9" step="2">
+    <label for="day">Date</label><input id="day" type="date">
+    <label for="time">Time</label><input id="time" type="time">
+    <label for="appointment">Appointment</label><input id="appointment" type="datetime-local">
+    <label for="month">Month</label><input id="month" type="month">
+    <label for="week">Week</label><input id="week" type="week">
+    <label for="choices">Choices</label>
+    <select id="choices" multiple>
+      <option value="alpha">Alpha</option>
+      <option value="beta">Beta</option>
+      <option value="gamma">Gamma</option>
+    </select>
+    <label for="notes">Notes</label><textarea id="notes"></textarea>
+    <label for="upload">Upload</label><input id="upload" type="file">
+    <label for="volume">Volume</label><input id="volume" type="range" min="1" max="9" step="2">
+    <label for="tint">Tint</label><input id="tint" type="color">
+    <label><input id="option-one" type="checkbox"> Option one</label>
+    <label><input id="choice-one" type="radio" name="choice" value="one"> One</label>
+    <label><input id="choice-two" type="radio" name="choice" value="two"> Two</label>
+    <label for="single-choice">Single choice</label>
+    <select id="single-choice">
+      <option value="first">First</option>
+      <option value="second">Second</option>
+    </select>
+    <button type="button">Action not inferred</button>
+  </form>
+</body>
+</html>
