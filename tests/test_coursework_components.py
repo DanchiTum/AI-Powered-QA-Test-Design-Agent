@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 import ai_service
 from src.agent_loop import run_agent_loop
-from src.mcp_server import MCPClient
+from src.mcp_server import MCPClient, MCPProtocolClient
 from src.models import AgentLimits
 from src.structured import dispatch_tool, validate_tool_arguments
 from tests.conftest import SAMPLE_HTML
@@ -15,6 +15,21 @@ def test_tool_invocation_returns_structured_result():
     result = MCPClient().call_tool("analyze_page", {"analysis": analysis})
     assert result["ok"] is True
     assert result["result"]["elements"]
+
+
+def test_official_mcp_sdk_stdio_initialize_list_and_call():
+    client = MCPProtocolClient()
+    result = client.call_tool(
+        "get_element_details",
+        {
+            "analysis": {"elements": [{"element_id": "el_001", "role": "checkbox"}]},
+            "element_id": "el_001",
+        },
+    )
+    assert result["ok"] is True
+    assert client.events[0]["operation"] == "initialize"
+    assert "validate_test_scenarios" in client.events[0]["tools"]
+    assert client.events[1]["operation"] == "call_tool"
 
 
 def test_ollama_tool_call_shape_is_consumed_by_adapter():

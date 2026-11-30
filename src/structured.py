@@ -11,11 +11,11 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "type": "function",
         "function": {
             "name": "analyze_page",
-            "description": "Return bounded static evidence for the supplied analyzed page.",
+            "description": "Fetch and return bounded static evidence for a public page.",
             "parameters": {
                 "type": "object",
-                "properties": {"analysis": {"type": "object"}},
-                "required": ["analysis"],
+                "properties": {"url": {"type": "string", "maxLength": 2048}},
+                "required": ["url"],
                 "additionalProperties": False,
             },
         },
@@ -72,14 +72,30 @@ def validate_tool_arguments(name: str, arguments: Any) -> tuple[bool, dict[str, 
         return False, "tool_not_allowed"
     if not isinstance(arguments, dict):
         return False, "arguments_must_be_object"
-    required = {
-        "analyze_page": {"analysis"},
+    required_keys = {
+        "analyze_page": {"url"},
         "get_element_details": {"analysis", "element_id"},
         "validate_test_scenarios": {"analysis", "scenarios", "test_types"},
-    }[name]
-    if set(arguments) != required:
+    }
+    if name == "analyze_page" and set(arguments) not in (
+        {"url"},
+        {"analysis"},
+        {"url", "analysis"},
+    ):
         return False, "invalid_argument_keys"
-    if not isinstance(arguments["analysis"], dict):
+    if name != "analyze_page" and set(arguments) != required_keys[name]:
+        return False, "invalid_argument_keys"
+    if name == "analyze_page" and "url" in arguments and (
+        not isinstance(arguments["url"], str)
+        or not arguments["url"]
+        or len(arguments["url"]) > 2048
+    ):
+        return False, "invalid_url"
+    if name == "analyze_page" and "analysis" in arguments and not isinstance(
+        arguments["analysis"], dict
+    ):
+        return False, "analysis_must_be_object"
+    if name != "analyze_page" and not isinstance(arguments["analysis"], dict):
         return False, "analysis_must_be_object"
     if name == "get_element_details" and (
         not isinstance(arguments["element_id"], str)

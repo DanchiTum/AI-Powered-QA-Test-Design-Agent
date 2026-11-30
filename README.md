@@ -71,10 +71,10 @@ python evals/run.py --offline
 python -m src.mcp_server
 ```
 
-The live end-to-end demonstration is `python -c "from evals.run import run_demo; print(run_demo())"`.
-MCP Inspector verification and a live Ollama measurement must be performed on a
-machine with those tools installed; this repository does not fabricate either
-result. Current deployment: <https://144.24.165.137>.
+The live end-to-end demonstration is `python evals/run.py --live`. MCP
+Inspector verification was performed with `tools/list` and
+`tools/call analyze_page`; current sanitized evidence is under `docs/traces/`.
+Current deployment: <https://144.24.165.137>.
 
 ## Local installation (Windows)
 

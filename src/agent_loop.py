@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Callable
 from typing import Any
 
-from src.mcp_server import MCPClient
+from src.mcp_server import MCPClient, MCPProtocolClient
 from src.models import AgentDiagnostics, AgentLimits
-from src.structured import dispatch_tool, parse_tool_calls, validate_final_scenarios
+from src.structured import parse_tool_calls, validate_final_scenarios
 
 ModelCall = Callable[[list[dict[str, Any]], int], dict[str, Any]]
 
@@ -17,7 +18,7 @@ def run_agent_loop(
     model_call: ModelCall,
     *,
     initial_messages: list[dict[str, Any]],
-    mcp_client: MCPClient,
+    mcp_client: MCPClient | MCPProtocolClient,
     limits: AgentLimits | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[dict[str, Any] | None, AgentDiagnostics]:
@@ -51,16 +52,21 @@ def run_agent_loop(
             assistant_message = response.get("message") or response
             messages.append(assistant_message)
             for call in calls:
-                result = dispatch_tool(call["name"], call["arguments"], mcp_client.server.dispatch)
+                result = mcp_client.call_tool(call["name"], call["arguments"])
                 diagnostics.tool_calls.append(
-                    {"name": call["name"], "id": call["id"], "ok": result.get("ok", False)}
+                    {
+                        "name": call["name"],
+                        "id": call["id"],
+                        "ok": result.get("ok", False),
+                        "mcp": result.get("_mcp"),
+                    }
                 )
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": call["id"],
                         "name": call["name"],
-                        "content": result,
+                        "content": json.dumps(result, ensure_ascii=True),
                     }
                 )
             continue

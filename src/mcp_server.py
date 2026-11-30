@@ -6,8 +6,11 @@ small JSON-RPC transport suitable for MCP Inspector and local demonstrations.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 from src.structured import dispatch_tool
@@ -25,6 +28,10 @@ def _bounded(value: Any) -> Any:
 class QAMCPServer:
     def dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         analysis = arguments.get("analysis") or {}
+        if name == "analyze_page" and "url" in arguments and not analysis:
+            from website_analyzer import analyze_website
+
+            analysis = analyze_website(arguments["url"])
         if name == "analyze_page":
             return _bounded(
                 {
@@ -64,6 +71,82 @@ class MCPClient:
         return dispatch_tool(name, arguments, self.server.dispatch)
 
 
+class MCPProtocolClient:
+    """Official MCP SDK client over a private stdio server subprocess."""
+
+    def __init__(self, analysis_context: dict[str, Any] | None = None) -> None:
+        self.events: list[dict[str, Any]] = []
+        self.analysis_context = analysis_context
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return asyncio.run(self._call_tool(name, arguments))
+
+    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "src.mcp_server", "--sdk-stdio"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+        )
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+                await session.initialize()
+                listed = await session.list_tools()
+                names = [tool.name for tool in listed.tools]
+                self.events.append(
+                    {"operation": "initialize", "ok": True, "tools": names}
+                )
+                if name not in names:
+                    return {
+                        "ok": False,
+                        "error": {"code": "tool_not_allowed", "message": name},
+                        "_mcp": {"transport": "stdio", "operation": "call_tool", "ok": False},
+                    }
+                call_arguments = dict(arguments)
+                if name == "analyze_page" and self.analysis_context is not None:
+                    call_arguments["analysis"] = self.analysis_context
+                result = await session.call_tool(
+                    name,
+                    call_arguments,
+                    read_timeout_seconds=timedelta(seconds=30),
+                )
+                value = _sdk_result_value(result)
+                ok = not bool(getattr(result, "isError", False))
+                event = {
+                    "operation": "call_tool",
+                    "name": name,
+                    "ok": ok,
+                    "transport": "stdio",
+                }
+                self.events.append(event)
+                if isinstance(value, dict) and "ok" in value:
+                    value = dict(value)
+                    value["_mcp"] = event
+                    return value
+                if not ok:
+                    return {
+                        "ok": False,
+                        "error": {"code": "mcp_tool_error", "message": str(value)},
+                        "_mcp": event,
+                    }
+                return {"ok": True, "result": value, "_mcp": event}
+
+
+def _sdk_result_value(result: Any) -> Any:
+    structured = getattr(result, "structuredContent", None)
+    if structured is not None:
+        return structured
+    for item in getattr(result, "content", []) or []:
+        text = getattr(item, "text", None)
+        if text:
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return {"text": text}
+    return {}
+
+
 def create_sdk_server():
     """Create the SDK server when the optional MCP SDK is installed."""
     try:
@@ -76,14 +159,36 @@ def create_sdk_server():
     sdk = FastMCP("qa-test-design-agent")
     server = QAMCPServer()
 
-    def analyze_page(arguments: dict[str, Any]) -> dict[str, Any]:
-        return server.dispatch("analyze_page", arguments)
+    def analyze_page(
+        url: str,
+        analysis: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {"url": url}
+        if analysis is not None:
+            args["analysis"] = analysis
+        return dispatch_tool("analyze_page", args, server.dispatch)
 
-    def get_element_details(arguments: dict[str, Any]) -> dict[str, Any]:
-        return server.dispatch("get_element_details", arguments)
+    def get_element_details(analysis: dict[str, Any], element_id: str) -> dict[str, Any]:
+        return dispatch_tool(
+            "get_element_details",
+            {"analysis": analysis, "element_id": element_id},
+            server.dispatch,
+        )
 
-    def validate_test_scenarios(arguments: dict[str, Any]) -> dict[str, Any]:
-        return server.dispatch("validate_test_scenarios", arguments)
+    def validate_test_scenarios(
+        analysis: dict[str, Any],
+        scenarios: list[dict[str, Any]],
+        test_types: list[str],
+    ) -> dict[str, Any]:
+        return dispatch_tool(
+            "validate_test_scenarios",
+            {
+                "analysis": analysis,
+                "scenarios": scenarios,
+                "test_types": test_types,
+            },
+            server.dispatch,
+        )
 
     sdk.add_tool(analyze_page, name="analyze_page")
     sdk.add_tool(get_element_details, name="get_element_details")
@@ -112,4 +217,7 @@ def run_stdio() -> None:
 
 
 if __name__ == "__main__":
-    run_stdio()
+    if "--sdk-stdio" in sys.argv:
+        create_sdk_server().run(transport="stdio")
+    else:
+        run_stdio()

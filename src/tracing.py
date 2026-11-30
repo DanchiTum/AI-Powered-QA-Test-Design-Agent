@@ -18,12 +18,13 @@ def append_trace(
     stop_reason: str | None = None,
     tool_calls: list[dict[str, Any]] | None = None,
     validation: str | None = None,
+    run_id: str | None = None,
 ) -> None:
     path = os.environ.get("QA_TRACE_PATH")
     if not path:
         path = str(Path("docs") / "traces" / "model-calls.jsonl")
     record = {
-        "run_id": os.environ.get("QA_RUN_ID") or str(uuid.uuid4()),
+        "run_id": run_id or os.environ.get("QA_RUN_ID") or str(uuid.uuid4()),
         "call_id": str(uuid.uuid4()),
         "model": model,
         "profile": profile,
@@ -45,3 +46,17 @@ def append_trace(
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=True) + "\n")
+
+
+def append_event(
+    filename: str,
+    *,
+    run_id: str,
+    event: dict[str, Any],
+) -> None:
+    path = os.environ.get("QA_TRACE_DIR") or str(Path("docs") / "traces")
+    target = Path(path) / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.open("a", encoding="utf-8").write(
+        json.dumps({"run_id": run_id, **event}, ensure_ascii=True) + "\n"
+    )

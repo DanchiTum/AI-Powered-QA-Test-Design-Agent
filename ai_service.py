@@ -11,6 +11,7 @@ import os
 import re
 import textwrap
 import time
+import uuid
 from collections import Counter
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
@@ -316,10 +317,26 @@ def generate_tests(
         max(cfg["max"], _estimate_supported_capacity(analysis, test_types, normalized_depth)),
     )
     catalog = catalog_by_id(analysis)
-    from src.mcp_server import MCPClient
+    from src.mcp_server import MCPClient, MCPProtocolClient
 
-    mcp_client = MCPClient()
-    mcp_evidence = mcp_client.call_tool("analyze_page", {"analysis": analysis})
+    mcp_client = (
+        MCPClient()
+        if os.environ.get("QA_MCP_TRANSPORT", "stdio").lower() == "inprocess"
+        else MCPProtocolClient(analysis_context=analysis)
+    )
+    run_id = str(uuid.uuid4())
+    budget_state = {
+        "started": time.monotonic(),
+        "steps": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+    }
+    evidence_args = (
+        {"analysis": analysis}
+        if isinstance(mcp_client, MCPClient)
+        else {"url": analysis.get("url", "")}
+    )
+    mcp_evidence = mcp_client.call_tool("analyze_page", evidence_args)
     if not mcp_evidence.get("ok"):
         raise AIServiceError(
             "The local MCP evidence tool failed.",
@@ -387,11 +404,21 @@ def generate_tests(
                     feedback=feedback,
                     repair=is_repair,
                     test_requirements=normalized_requirements.get("test_requirements", ""),
+                    mcp_client=mcp_client,
+                    run_id=run_id,
+                    budget_state=budget_state,
                 )
             except AIServiceError as exc:
                 diagnostic = exc.details.get("diagnostics")
                 if isinstance(diagnostic, dict):
                     request_diagnostics.append(diagnostic)
+                if exc.details.get("agent_stop_reason"):
+                    request_diagnostics.append(
+                        {
+                            "agent_stop_reason": exc.details["agent_stop_reason"],
+                            "budget": dict(budget_state),
+                        }
+                    )
                 actual_model = exc.details.get("model") or actual_model
                 for token_type in ("input", "output"):
                     count = exc.details.get(f"{token_type}_tokens")
@@ -460,7 +487,28 @@ def generate_tests(
                 "accepted": len((mcp_validation.get("result") or {}).get("accepted") or [])
                 if mcp_validation.get("ok")
                 else 0,
+                "transport": (mcp_validation.get("_mcp") or {}).get("transport"),
             }
+            diagnostic["run_id"] = run_id
+            diagnostic["budget"] = dict(budget_state)
+            diagnostic["mcp_events"] = list(getattr(mcp_client, "events", []))
+            from src.tracing import append_event
+
+            append_event(
+                "mcp-calls.jsonl",
+                run_id=run_id,
+                event={"events": diagnostic["mcp_events"]},
+            )
+            append_event(
+                "validation.jsonl",
+                run_id=run_id,
+                event={
+                    "accepted": len(batch_valid),
+                    "proposed": len(raw_items),
+                    "rejected": max(0, len(raw_items) - len(batch_valid)),
+                    "mcp_ok": mcp_validation.get("ok", False),
+                },
+            )
             rejected_reasons.update(batch_rejections)
             collected.extend(batch_valid)
             diagnostic.update(
@@ -2462,6 +2510,7 @@ def _chat(
     test_requirements: str = "",
     tool_messages: list[dict[str, Any]] | None = None,
     output_tokens: int | None = None,
+    include_tools: bool = True,
 ) -> dict[str, Any]:
     ollama_url = _require_local_ollama_url(ollama_url)
     compact = _compact_evidence(analysis)
@@ -2558,12 +2607,13 @@ def _chat(
             ),
         },
         "format": schema,
-        "tools": _coursework_tool_schemas(),
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
         ],
     }
+    if include_tools:
+        payload["tools"] = _coursework_tool_schemas()
     if tool_messages:
         payload["messages"].extend(tool_messages[-8:])
 
@@ -2695,19 +2745,6 @@ def _chat(
         "completion_reason": body.get("done_reason"),
         "truncated": truncated,
     }
-    from src.tracing import append_trace
-
-    append_trace(
-        model=str(body.get("model") or model),
-        metrics={
-            "input_tokens": usage["input"],
-            "output_tokens": usage["output"],
-            "latency_seconds": elapsed,
-        },
-        stop_reason=body.get("done_reason"),
-        tool_calls=[],
-        validation="pending",
-    )
     LOGGER.info(
         "Ollama response request=%d repair=%s prompt_chars=%d prompt_tokens=%s "
         "generated_tokens=%s load_seconds=%s prompt_eval_seconds=%s "
@@ -2801,20 +2838,93 @@ def _chat_with_tools(
     test_types: list[str],
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Run the custom coursework loop around the existing Ollama adapter."""
+    """Run native tool selection, MCP dispatch, then final schema generation."""
     from src.agent_loop import run_agent_loop
     from src.models import AgentLimits
-    from src.mcp_server import MCPClient
+    from src.structured import parse_tool_calls
+    from src.tracing import append_trace
 
-    client = MCPClient()
+    client = kwargs.pop("mcp_client")
+    run_id = kwargs.pop("run_id")
+    budget_state = kwargs.pop("budget_state")
+    max_steps = int(os.environ.get("QA_AGENT_MAX_STEPS", "4"))
+    total_token_budget = int(os.environ.get("QA_AGENT_TOKEN_BUDGET", "4096"))
+    timeout_seconds = float(os.environ.get("QA_AGENT_TIMEOUT", "120"))
+    remaining_steps = max_steps - int(budget_state["steps"])
+    remaining_tokens = total_token_budget - int(
+        budget_state["input_tokens"] + budget_state["output_tokens"]
+    )
+    remaining_time = timeout_seconds - (time.monotonic() - budget_state["started"])
+    if remaining_steps < 1:
+        raise AIServiceError(
+            "The shared agent step budget is exhausted.",
+            "malformed_ai_response",
+            {"agent_stop_reason": "step_limit"},
+        )
+    if remaining_tokens < 1:
+        raise AIServiceError(
+            "The shared agent token budget is exhausted.",
+            "malformed_ai_response",
+            {"agent_stop_reason": "token_limit"},
+        )
+    if remaining_time <= 0:
+        raise AIServiceError(
+            "The shared agent time budget is exhausted.",
+            "ai_timeout",
+            {"agent_stop_reason": "time_limit"},
+        )
     limits = AgentLimits(
-        max_steps=int(os.environ.get("QA_AGENT_MAX_STEPS", "4")),
-        total_token_budget=int(os.environ.get("QA_AGENT_TOKEN_BUDGET", "4096")),
-        timeout_seconds=float(os.environ.get("QA_AGENT_TIMEOUT", "120")),
+        max_steps=remaining_steps,
+        total_token_budget=remaining_tokens,
+        timeout_seconds=remaining_time,
         per_call_output_tokens=int(os.environ.get("QA_AGENT_OUTPUT_TOKENS", "512")),
     )
+    native_tools = os.environ.get("QA_REQUIRE_NATIVE_TOOL_CALL", "1").lower() not in {
+        "0",
+        "false",
+        "no",
+    }
 
     def model_call(messages: list[dict[str, Any]], output_limit: int) -> dict[str, Any]:
+        if not messages:
+            if not native_tools:
+                raw = _chat(
+                    analysis,
+                    test_types,
+                    output_tokens=output_limit,
+                    **kwargs,
+                )
+                return {
+                    "final": raw,
+                    "input_tokens": (raw.get("_usage") or {}).get("input"),
+                    "output_tokens": (raw.get("_usage") or {}).get("output"),
+                    "stop_reason": (raw.get("_diagnostics") or {}).get("completion_reason"),
+                }
+            raw = _native_tool_request(
+                analysis,
+                ollama_url=kwargs["ollama_url"],
+                model=kwargs["model"],
+                timeout=kwargs["timeout"],
+                output_tokens=output_limit,
+            )
+            append_trace(
+                run_id=run_id,
+                model=raw["_model"],
+                metrics={
+                    "input_tokens": raw["_usage"].get("input"),
+                    "output_tokens": raw["_usage"].get("output"),
+                    "latency_seconds": raw["_diagnostics"].get("request_duration_seconds"),
+                },
+                stop_reason=raw["_diagnostics"].get("completion_reason"),
+                tool_calls=raw.get("tool_calls"),
+                validation="tool_request" if raw.get("tool_calls") else "tool_request_missing",
+            )
+            return {
+                "message": raw.get("_message", {}),
+                "input_tokens": raw["_usage"].get("input"),
+                "output_tokens": raw["_usage"].get("output"),
+                "stop_reason": raw["_diagnostics"].get("completion_reason"),
+            }
         tool_messages = [
             item for item in messages
             if item.get("role") in {"assistant", "tool"}
@@ -2824,17 +2934,28 @@ def _chat_with_tools(
             test_types,
             tool_messages=tool_messages,
             output_tokens=output_limit,
+            include_tools=False,
             **kwargs,
+        )
+        append_trace(
+            run_id=run_id,
+            model=raw.get("_model") or kwargs["model"],
+            metrics={
+                "input_tokens": (raw.get("_usage") or {}).get("input"),
+                "output_tokens": (raw.get("_usage") or {}).get("output"),
+                "latency_seconds": (raw.get("_diagnostics") or {}).get(
+                    "request_duration_seconds"
+                ),
+            },
+            stop_reason=(raw.get("_diagnostics") or {}).get("completion_reason"),
+            tool_calls=parse_tool_calls(raw.get("_message") or {}),
+            validation="schema_valid" if raw.get("tests") is not None else "schema_invalid",
         )
         base = {
             "input_tokens": (raw.get("_usage") or {}).get("input"),
             "output_tokens": (raw.get("_usage") or {}).get("output"),
             "stop_reason": (raw.get("_diagnostics") or {}).get("completion_reason"),
         }
-        if raw.get("tool_calls"):
-            base["message"] = raw.get("_message") or {}
-            base["_raw"] = raw
-            return base
         base["final"] = raw
         return base
 
@@ -2844,6 +2965,15 @@ def _chat_with_tools(
         mcp_client=client,
         limits=limits,
     )
+    budget_state["steps"] += diagnostics.steps
+    budget_state["input_tokens"] += diagnostics.input_tokens
+    budget_state["output_tokens"] += diagnostics.output_tokens
+    if native_tools and not diagnostics.tool_calls:
+        raise AIServiceError(
+            "The local model did not produce a native MCP tool call.",
+            "malformed_ai_response",
+            {"agent_stop_reason": diagnostics.stop_reason},
+        )
     if result is None:
         raise AIServiceError(
             f"Agent loop stopped before a valid final response ({diagnostics.stop_reason}).",
@@ -2856,6 +2986,7 @@ def _chat_with_tools(
         "output_tokens": diagnostics.output_tokens,
         "stop_reason": diagnostics.stop_reason,
         "tool_calls": diagnostics.tool_calls,
+        "budget": dict(budget_state),
     }
     result["_usage"] = {
         "input": diagnostics.input_tokens,
@@ -2868,6 +2999,78 @@ def _chat_with_tools(
         "tool_calls": diagnostics.tool_calls,
     }
     return result
+
+
+def _native_tool_request(
+    analysis: dict[str, Any],
+    *,
+    ollama_url: str,
+    model: str,
+    timeout: int,
+    output_tokens: int,
+) -> dict[str, Any]:
+    """Ask Ollama for a native function call without JSON output formatting."""
+    ollama_url = _require_local_ollama_url(ollama_url)
+    url = str(analysis.get("url") or "")
+    prompt = (
+        "Call the analyze_page function now. Return a native tool call only; "
+        "do not explain the call and do not return JSON prose. "
+        f"The public page URL is: {url}"
+    )
+    payload = {
+        "model": model,
+        "stream": False,
+        "think": False,
+        "tools": [_coursework_tool_schemas()[0]],
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a tool-using QA planner. You must call the available function.",
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "options": {
+            "temperature": 0,
+            "num_ctx": 1024,
+            "num_predict": min(max(128, output_tokens), 256),
+        },
+    }
+    started = time.monotonic()
+    try:
+        response = requests.post(
+            f"{ollama_url}/api/chat",
+            json=payload,
+            timeout=timeout,
+            proxies={"http": None, "https": None},
+        )
+        response.raise_for_status()
+        body = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise AIServiceError(
+            "Ollama tool-call request failed.",
+            "ollama_unavailable",
+            {"request_duration_seconds": round(time.monotonic() - started, 2)},
+        ) from exc
+    message = body.get("message") or {}
+    from src.structured import parse_tool_calls
+
+    calls = parse_tool_calls(message)
+    usage = {
+        "input": body.get("prompt_eval_count"),
+        "output": body.get("eval_count"),
+    }
+    diagnostics = {
+        "request_duration_seconds": round(time.monotonic() - started, 2),
+        "completion_reason": body.get("done_reason"),
+        "model": str(body.get("model") or model),
+    }
+    return {
+        "_model": diagnostics["model"],
+        "_message": message,
+        "_usage": usage,
+        "_diagnostics": diagnostics,
+        "tool_calls": calls,
+    }
 
 
 def _nanoseconds_to_seconds(value: Any) -> float | None:
