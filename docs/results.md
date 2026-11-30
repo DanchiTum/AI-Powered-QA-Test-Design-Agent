@@ -12,5 +12,5 @@ zero local model API cost. Each model-backed case made one native
 stopped at `token_limit`. These results are preserved in `evals/report.md` and
 the sanitized files under `docs/traces/`.
 
-The full regression suite passed 116/116 tests in the final verification run;
+The full regression suite passed 117/117 tests in the final verification run;
 this is not a claim of browser execution coverage.
