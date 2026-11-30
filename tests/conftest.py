@@ -7,6 +7,7 @@ from app import app
 
 os.environ.setdefault("QA_MCP_TRANSPORT", "inprocess")
 os.environ.setdefault("QA_REQUIRE_NATIVE_TOOL_CALL", "0")
+os.environ.setdefault("QA_TRACE_DIR", "docs/traces/test-runtime")
 
 
 @pytest.fixture
