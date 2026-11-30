@@ -11,6 +11,7 @@ __pycache__/
 
 # Local environment files and credentials
 .env
+docs/traces/*.jsonl
 .env.*
 !.env.example
 
