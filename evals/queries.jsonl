@@ -1,0 +1,10 @@
+{"id":"checkbox","input":{"fixture":"data/sample/forms.html","focus":"checkbox"},"expected_behavior":"check required checkbox","evidence_refs":["agree"],"must_cite":true,"tags":["functional","checkbox"]}
+{"id":"numeric","input":{"fixture":"data/sample/forms.html","focus":"number"},"expected_behavior":"cover numeric bounds","evidence_refs":["age"],"must_cite":true,"tags":["functional","negative","numeric"]}
+{"id":"select","input":{"fixture":"data/sample/forms.html","focus":"select"},"expected_behavior":"select an enabled option","evidence_refs":["role"],"must_cite":true,"tags":["functional","select"]}
+{"id":"email","input":{"fixture":"data/sample/forms.html","focus":"email"},"expected_behavior":"reject invalid email","evidence_refs":["email"],"must_cite":true,"tags":["negative","email"]}
+{"id":"required","input":{"fixture":"data/sample/forms.html","focus":"required"},"expected_behavior":"reject missing required value","evidence_refs":["name"],"must_cite":true,"tags":["negative","required"]}
+{"id":"complex_form","input":{"fixture":"data/sample/forms.html","focus":"form"},"expected_behavior":"cover multiple controls without duplicates","evidence_refs":["agree","age","email","role","name"],"must_cite":true,"tags":["functional","negative","form"]}
+{"id":"unsupported","input":{"fixture":"data/sample/forms.html","focus":"server-side payment"},"expected_behavior":"refuse unsupported server behavior","evidence_refs":[],"must_cite":false,"tags":["refusal","unsupported"]}
+{"id":"invalid_url","input":{"url":"not-a-url"},"expected_behavior":"return invalid_url","evidence_refs":[],"must_cite":false,"tags":["refusal","safety"]}
+{"id":"unsafe_address","input":{"url":"http://127.0.0.1:8000"},"expected_behavior":"return unsafe_url","evidence_refs":[],"must_cite":false,"tags":["refusal","ssrf"]}
+{"id":"budget_exhaustion","input":{"fixture":"data/sample/forms.html","budget":{"max_steps":1,"tokens":1}},"expected_behavior":"stop with an explicit budget reason","evidence_refs":[],"must_cite":false,"tags":["agent","limits"]}
