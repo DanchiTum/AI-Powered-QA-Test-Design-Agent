@@ -533,18 +533,31 @@ def _extract_element(
 
 
 def _is_static_hidden_or_honeypot(tag: Tag) -> bool:
-    if tag.has_attr("hidden") or str(tag.get("aria-hidden") or "").lower() == "true":
-        return True
-    style = str(tag.get("style") or "").replace(" ", "").lower()
-    if "display:none" in style or "visibility:hidden" in style:
-        return True
-    marker = " ".join(
-        str(tag.get(attribute) or "")
-        for attribute in ("id", "name", "class", "data-testid", "data-test", "data-qa")
-    ).lower()
-    return bool(
-        re.search(r"\b(?:honeypot|honey-pot|bot-field|trap-field|anti-bot)\b", marker)
-    )
+    current: Tag | None = tag
+    while current is not None:
+        if current.has_attr("hidden") or str(current.get("aria-hidden") or "").lower() == "true":
+            return True
+        style = str(current.get("style") or "").replace(" ", "").lower()
+        if "display:none" in style or "visibility:hidden" in style:
+            return True
+        marker = " ".join(
+            str(current.get(attribute) or "")
+            for attribute in (
+                "id",
+                "name",
+                "class",
+                "data-testid",
+                "data-test",
+                "data-qa",
+            )
+        ).lower()
+        if current is tag and re.search(
+            r"\b(?:honeypot|honey-pot|bot-field|trap-field|anti-bot)\b",
+            marker,
+        ):
+            return True
+        current = current.parent if isinstance(current.parent, Tag) else None
+    return False
 
 
 def unique_locator(tag: Tag, soup: BeautifulSoup) -> dict[str, Any]:

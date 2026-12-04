@@ -2,6 +2,9 @@
 
 - Static HTML cannot observe JavaScript-created controls, server-side outcomes,
   authentication flows, or dynamic redirects.
+- Explicit hidden attributes, hidden ancestors, and obvious static hidden
+  markers are excluded, but CSS media queries, runtime modal/wizard state, and
+  JavaScript-dependent visibility cannot be inferred reliably from HTML.
 - Ollama may be unavailable or time out; hybrid mode retains deterministic
   fallback and reports the error.
 - Agent calls are bounded by steps, total tokens, output tokens, and deadline.
@@ -14,3 +17,7 @@
 - AI scenario semantic acceptance is not guaranteed: recent production
   samples showed low acceptance and truthful deterministic fallback remains
   necessary. Static HTML cannot establish dynamic application outcomes.
+- Client-side HTML5-invalid scenarios are checked without clicking submit;
+  configured server-side outcomes remain outside the static evidence boundary.
+- A disabled cloud-model profile is documented for coursework compatibility,
+  but no cloud inference integration is activated or tested.

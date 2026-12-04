@@ -13,6 +13,8 @@ __pycache__/
 .env
 docs/traces/*.jsonl
 docs/traces/test-runtime/
+docs/traces/final/
+coursework_live_result.json
 .env.*
 !.env.example
 

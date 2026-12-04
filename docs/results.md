@@ -1,36 +1,39 @@
 # Results
 
-The reproducible benchmark is implemented in `evals/run.py` and uses the
-synthetic form fixture. Offline evaluation passed 8/10 cases; the two preserved
-baseline failures were checkbox and select coverage at quick depth.
+## Corrected offline benchmark
 
-The live run on 2026-11-30 used Qwen3:4b and the official MCP stdio client at
-revision `741e5ea`. It passed 10/10 cases, with 14,623 input tokens, 3,717
-output tokens, median latency 50.017 seconds, seven model-backed cases, and
-zero local model API cost. Each model-backed case made one native
-`analyze_page` tool call and six initialize/list/call MCP events. The budget case
-stopped at `token_limit`. These results are preserved in `evals/report.md` and
-the sanitized files under `docs/traces/`.
+`python evals/run.py --offline` evaluates the ten unchanged cases in
+`evals/queries.jsonl`. The deterministic baseline now uses the same controlled
+fixture and evidence references for every case. It passed **10/10**:
 
-The full regression suite passed 117/117 tests in the final verification run;
-this is not a claim of browser execution coverage.
+- checkbox, numeric, select, email, required, and complex-form cases achieved
+  1.0 evidence coverage;
+- unsupported server behavior returned configuration-required output without a
+  submission;
+- invalid and unsafe URLs called the real analyzer safety functions;
+- budget exhaustion called the real bounded agent loop and stopped with
+  `token_limit`.
 
-The verified Oracle ARM64 production run at revision `365b04b` used
-`qwen3:4b-instruct` (model ID `0edcdef34593`) with MCP stdio and completed in
-90.30 seconds. It used two agent steps, 536 input tokens and 91 output tokens;
-the native `analyze_page` call took 52.40 seconds (225/29 tokens) and final
-structured generation took 35.44 seconds (311/62 tokens). It accepted one AI
-scenario, rejected none, added three deterministic scenarios, and generated
-four tests with no Ollama error or fallback.
+Evidence coverage measures references in scenario evidence; it is not full
+functional correctness or browser execution.
 
-This is one measured run, not a universal reliability or quality claim.
+## Live and production measurements
 
-The final local live evaluation on 2026-12-04 used the returned Ollama model
-`qwen3:4b-instruct`, genuine native tool calls, and MCP stdio. All 10/10
-evaluation cases passed. The seven model-backed cases made seven native tool
-calls and 90 recorded MCP events; median latency was 17.462 seconds, with
-8,574 input and 1,350 output tokens and `$0.00` API cost. Across those cases,
-3 of 15 proposed AI scenarios were accepted (20.0%), 12 were rejected, and
-the rejection reasons were `unsupported_or_misordered_assertion` (10) and
-`select_without_selected_value_assertion` (2). The remaining scenarios came
-from deterministic fallback; these acceptance figures are not universal.
+The final local live run with returned model `qwen3:4b-instruct`, genuine native
+tool calls, and MCP stdio passed 10/10 benchmark cases. Seven model-backed
+cases made seven native tool calls and recorded 98 MCP events. Median latency
+was 22.505 seconds, with 9,345 input and 2,323 output tokens and `$0.00` model
+API cost. Of 32 proposed AI scenarios, 1 was accepted (3.1%) and 31 rejected:
+26 `unsupported_or_misordered_assertion` and 5
+`select_without_selected_value_assertion`. These figures are a measured sample,
+not a universal reliability claim.
+
+The verified Oracle ARM64 run at revision `365b04b` used
+`qwen3:4b-instruct` ID `0edcdef34593`, MCP stdio, two agent steps, and completed
+in 90.30 seconds. It used 536 input and 91 output tokens, accepted one AI
+scenario, added three deterministic scenarios, and generated four tests with
+no fallback or Ollama error.
+
+The regression suite passed 126/126. Controlled authorized browser execution
+was verified separately; Flask never executes generated code and no
+third-party form was submitted.

@@ -12,9 +12,18 @@ This entry is written from the current session evidence and is not backdated.
 | 2026-12-04 | Optimized the Oracle CPU agent pipeline without changing the model or UI. | The deadline now includes MCP and decreases per request; final output uses a separate 384-token cap; final prompts contain compact MCP evidence only; repair reuses prior native evidence. Local stdio demonstration: 43.21s total, native 198/509 tokens, final 501/300 tokens, then truthful rule-based fallback after semantic rejection. |
 | 2026-12-05 | Corrected final MCP evidence handoff and tightened generic scenario safety. | MCP `result.evidence` is now unwrapped into one explicit final page contract; hidden/honeypot controls are excluded, external form submission is rejected, multi-select assertions render with `to_have_values`, and mixed mobile/desktop actions are rejected. Regression suite: 126 passed. |
 | 2026-12-05 | Finalized the primary model documentation. | `qwen3:4b-instruct` ID `0edcdef34593` is primary; `qwen3:4b` ID `359d7dd4bcda` is experimental. The documented Oracle run at revision `365b04b` measured 90.30s, 536/91 tokens, one accepted AI scenario, three deterministic scenarios, and four total tests. |
-| 2026-12-04 | Completed final local verification with the primary model. | Ollama returned `qwen3:4b-instruct`; 10/10 Live Eval cases passed with seven genuine native calls and MCP stdio. Seven model-backed cases measured 8,574/1,350 tokens and 17.462s median latency. AI acceptance was 3/15 (20.0%); 12 rejections were recorded without weakening validation: 10 `unsupported_or_misordered_assertion`, 2 `select_without_selected_value_assertion`. |
+| 2026-12-04 | Completed final local verification with the primary model. | Ollama returned `qwen3:4b-instruct`; 10/10 Live Eval cases passed with seven genuine native calls and MCP stdio. Seven model-backed cases measured 9,345/2,323 tokens and 22.505s median latency. AI acceptance was 1/32 (3.1%); 31 rejections were recorded without weakening validation: 26 `unsupported_or_misordered_assertion`, 5 `select_without_selected_value_assertion`. |
+| 2026-12-04 | Wrote and committed the final coursework specification before implementation. | `docs/specs/final-coursework-submission.md`, commit `2a9cfce`. |
+| 2026-12-04 | Corrected final safety and evaluation behavior. | Hidden ancestors are filtered conservatively; client-side invalid and unconfigured scenarios no longer click submit; offline refusal and budget cases call real components. Focused AI-service tests and offline evaluation passed. |
 
-No delegated agent action is claimed. The initial in-process MCP approach was
-corrected to an official stdio client after inspection; failed baseline cases and
-live repair/budget failures were retained in the measured reports rather than
-removed.
+## Action summary
+
+| Category | Recorded fact |
+|---|---|
+| Delegated | No delegation was used in this final coursework session; earlier historical delegation is not asserted without evidence. |
+| Rejected | No paid/cloud inference, model change, UI rewrite, unauthorized submission, fabricated tool call, or weakened semantic validation was accepted. |
+| Corrected | In-process/stdio documentation, stale model labels, evidence compaction, unconfigured submits, hidden ancestors, and hardcoded offline refusal/budget outcomes were corrected where measured evidence supported the change. |
+
+Copilot assistance was used through the terminal session for code inspection,
+implementation, testing, and documentation. Human instructions selected scope,
+constraints, and acceptance criteria. No instructor approval is claimed.

@@ -981,6 +981,42 @@ def test_hidden_and_honeypot_controls_are_not_exposed_as_actionable_evidence():
     assert compact_ids == {analysis["elements"][0]["element_id"]}
 
 
+def test_hidden_ancestor_controls_are_not_exposed_as_actionable_evidence():
+    analysis = parse_html(
+        """
+        <div aria-hidden="true" class="modal wizard">
+          <label for="step">Step</label><input id="step" type="text">
+        </div>
+        <div class="modal">
+          <label for="visible">Visible</label><input id="visible" type="text">
+        </div>
+        """,
+        "https://example.com/wizard",
+    )
+
+    assert {element["html_id"] for element in analysis["elements"]} == {"visible"}
+
+
+def test_deterministic_html5_negative_scenarios_never_click_submit():
+    analysis = parse_html(
+        """
+        <form action="/submit">
+          <label for="email">Email</label>
+          <input id="email" type="email" required>
+          <button type="submit">Submit</button>
+        </form>
+        """,
+        "https://example.com/form",
+    )
+    tests = deterministic_tests(analysis, ["negative"], depth="extended", max_tests=8)
+
+    assert tests
+    assert all(
+        not any(action.get("op") == "click" for action in test["actions"])
+        for test in tests
+    )
+
+
 def test_external_form_submission_is_rejected_without_configuration():
     analysis = parse_html(
         """
@@ -1560,6 +1596,7 @@ def test_unconfigured_login_template_keeps_field_checks_and_defers_submission():
     cleaned = sanitize_tests([scenario], analysis, ["functional"])
     assert len(cleaned) == 1
     assert cleaned[0]["requires_configuration"] is True
+    assert not any(action.get("op") == "click" for action in cleaned[0]["actions"])
     assert "Manual configuration required before submission" in cleaned[0]["steps"][-1]
     code = render_playwright_code(cleaned, analysis)
 
