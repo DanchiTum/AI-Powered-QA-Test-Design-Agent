@@ -351,7 +351,7 @@ def test_hybrid_reports_malformed_ai_json_and_uses_labeled_fallback(client):
     assert response.status_code == 200
     payload = response.get_json()
     assert payload["generation_source"] == "rule_based_fallback"
-    assert payload["model"] == "qwen3:4b"
+    assert payload["model"] == "qwen3:4b-instruct"
     assert payload["summary"]["ollama_error"]
     assert {test["origin"] for test in payload["tests"]} == {"rule_based_fallback"}
 

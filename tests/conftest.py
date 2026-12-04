@@ -1,6 +1,7 @@
 import pytest
 
 import app as app_module
+import ai_service
 from app import app
 
 @pytest.fixture(autouse=True)
@@ -8,6 +9,7 @@ def isolate_generation_environment(monkeypatch):
     """Keep local .env settings from changing ordinary test behavior."""
     monkeypatch.setenv("QA_MCP_TRANSPORT", "inprocess")
     monkeypatch.setenv("QA_REQUIRE_NATIVE_TOOL_CALL", "0")
+    monkeypatch.setenv("OLLAMA_MODEL", ai_service.DEFAULT_MODEL)
     monkeypatch.setenv("QA_TRACE_DIR", "docs/traces/test-runtime")
 
 
