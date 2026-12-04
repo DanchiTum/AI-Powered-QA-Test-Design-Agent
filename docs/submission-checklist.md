@@ -4,6 +4,25 @@ This checklist adapts the course's TypeScript-oriented examples to this
 repository's Python 3.11/Flask structure. Statuses mean **verified**,
 **partial**, **unverified**, or **not claimed**.
 
+## Seven rubric categories
+
+1. **Problem definition and boundaries** — task, user, inputs, outputs, and
+   domain/technical/ethical limits are in `README.md`.
+2. **Architecture** — the real Flask, analyzer, service, loop, MCP, contract,
+   validator, and renderer flow is in `docs/architecture.md`.
+3. **Model use** — local Ollama profiles, native calls, budgets, and the
+   disabled cloud contract are in `src/models.py` and `docs/decisions.md`.
+4. **Functional components** — structured tool calling, custom loop, and MCP
+   each have source, tests, and measured metrics in `docs/results.md`.
+5. **Evaluation and observability** — cases, traces, refusal/budget checks,
+   token/time accounting, and separate metrics are in `evals/` and
+   `docs/traces/`.
+6. **Efficiency and limitations** — Oracle CPU constraints, cost, rate limit,
+   and static-analysis limitations are in `docs/cost.md` and `docs/limits.md`.
+7. **Documentation and presentation** — reproducibility, defense procedure,
+   facts, data provenance, and process artifacts are in `README.md`,
+   `AGENTS.md`, `docs/defense.md`, and this checklist.
+
 | Requirement | Evidence path | Status and limitation |
 |---|---|---|
 | Formal task, user, input, output | `README.md` | Verified; static public-page scope is explicit. |

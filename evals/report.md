@@ -7,8 +7,8 @@ not performed by Flask; any execution metric is reported separately.
 ## Corrected offline run
 
 - Date: 2026-12-04
-- Source revision: `2a9cfce` plus working-tree changes
-- Working tree: dirty during implementation
+- Source revision: `ea91ea1`
+- Working tree: clean in the separate Python 3.11 candidate clone
 - Model/API calls: 0
 - Result: **10/10 passed**
 - Evidence coverage: 1.0 for the six fixture coverage cases and the
