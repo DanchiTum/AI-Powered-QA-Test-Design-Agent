@@ -67,7 +67,12 @@ class MCPClient:
     def __init__(self, server: QAMCPServer | None = None) -> None:
         self.server = server or QAMCPServer()
 
-    def call_tool(self, name: str, arguments: Any) -> dict[str, Any]:
+    def call_tool(
+        self,
+        name: str,
+        arguments: Any,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
         return dispatch_tool(name, arguments, self.server.dispatch)
 
 
@@ -78,10 +83,33 @@ class MCPProtocolClient:
         self.events: list[dict[str, Any]] = []
         self.analysis_context = analysis_context
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        return asyncio.run(self._call_tool(name, arguments))
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return asyncio.run(self._call_tool(name, arguments, timeout_seconds))
 
-    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    async def _call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            raise TimeoutError("MCP operation deadline expired.")
+        operation = self._call_tool_inner(name, arguments, timeout_seconds)
+        if timeout_seconds is None:
+            return await operation
+        return await asyncio.wait_for(operation, timeout=timeout_seconds)
+
+    async def _call_tool_inner(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        timeout_seconds: float | None,
+    ) -> dict[str, Any]:
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
@@ -109,7 +137,11 @@ class MCPProtocolClient:
                 result = await session.call_tool(
                     name,
                     call_arguments,
-                    read_timeout_seconds=timedelta(seconds=30),
+                    read_timeout_seconds=timedelta(
+                        seconds=min(30, timeout_seconds)
+                        if timeout_seconds is not None
+                        else 30
+                    ),
                 )
                 value = _sdk_result_value(result)
                 ok = not bool(getattr(result, "isError", False))

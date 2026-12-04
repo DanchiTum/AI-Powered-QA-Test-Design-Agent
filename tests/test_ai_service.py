@@ -1,4 +1,5 @@
 import ast
+import json
 import re
 from collections import Counter
 from datetime import date
@@ -900,6 +901,58 @@ def test_user_requirements_are_redacted_before_the_ollama_request():
     assert result["_diagnostics"]["prompt_eval_seconds"] == 0.125
     assert result["_diagnostics"]["inference_seconds"] == 0.25
     assert result["_diagnostics"]["completion_reason"] == "length"
+
+
+def test_final_tool_context_uses_compact_mcp_evidence_once():
+    analysis = _analysis()
+    response = ai_service.requests.Response()
+    response.status_code = 200
+    response._content = (
+        b'{"model":"qwen3:4b","prompt_eval_count":20,"eval_count":8,'
+        b'"done_reason":"stop","message":{"content":"{\\"tests\\":[]}"}}'
+    )
+    tool_messages = [
+        {
+            "role": "assistant",
+            "content": "long reasoning that is not needed for final generation",
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "function": {
+                        "name": "analyze_page",
+                        "arguments": {"url": analysis["url"]},
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call-1",
+            "name": "analyze_page",
+            "content": json.dumps(
+                {"ok": True, "result": analysis, "_mcp": {"transport": "stdio"}}
+            ),
+        },
+    ]
+    with patch("ai_service.requests.post", return_value=response) as post:
+        ai_service._chat(
+            analysis,
+            ["functional"],
+            desired_count=1,
+            covered_tests=[],
+            depth="quick",
+            ollama_url="http://localhost:11434",
+            model="qwen3:4b",
+            timeout=10,
+            tool_messages=tool_messages,
+            include_tools=False,
+        )
+
+    messages = post.call_args.kwargs["json"]["messages"]
+    assert "page" not in json.loads(messages[1]["content"])
+    assert "long reasoning" not in messages[2].get("content", "")
+    assert "_mcp" not in messages[3]["content"]
+    assert len(messages[3]["content"]) < len(tool_messages[1]["content"])
 
 
 def test_configured_login_outcome_runs_with_environment_guard_instead_of_unconditional_skip():
