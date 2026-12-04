@@ -69,6 +69,43 @@ def test_ollama_tool_call_shape_is_consumed_by_adapter():
     assert post.call_args.kwargs["json"]["tools"]
 
 
+def test_native_tool_request_allows_qwen_reasoning_before_one_tool_call():
+    response = Mock(
+        status_code=200,
+        json=lambda: {
+            "model": "qwen3:4b",
+            "message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "function": {
+                            "name": "analyze_page",
+                            "arguments": {"url": "https://example.com/login"},
+                        },
+                    }
+                ],
+            },
+            "prompt_eval_count": 194,
+            "eval_count": 329,
+            "done_reason": "stop",
+        },
+    )
+    with patch("ai_service.requests.post", return_value=response) as post:
+        result = ai_service._native_tool_request(
+            parse_html(SAMPLE_HTML, "https://example.com/login"),
+            ollama_url="http://127.0.0.1:11434",
+            model="qwen3:4b",
+            timeout=1,
+            output_tokens=512,
+        )
+    payload = post.call_args.kwargs["json"]
+    assert payload["think"] is False
+    assert payload["options"]["num_predict"] == 512
+    assert "exactly once" in payload["messages"][0]["content"]
+    assert len(result["tool_calls"]) == 1
+
+
 def test_tool_failure_is_structured_and_allowlisted():
     result = dispatch_tool("run_shell", {}, lambda name, args: {})
     assert result == {
@@ -155,6 +192,70 @@ def test_agent_loop_stops_at_step_limit():
     )
     assert result is None
     assert diagnostics.stop_reason == "step_limit"
+
+
+def test_agent_loop_retries_missing_native_tool_call_without_structured_transition():
+    responses = iter(
+        [
+            {
+                "message": {"role": "assistant", "content": "I will inspect the page."},
+                "native_tool_call_required": True,
+                "native_tool_call_retryable": True,
+                "input_tokens": 2,
+                "output_tokens": 4,
+            },
+            {
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call-2",
+                            "function": {
+                                "name": "analyze_page",
+                                "arguments": {"analysis": {}},
+                            },
+                        }
+                    ],
+                },
+                "input_tokens": 2,
+                "output_tokens": 2,
+            },
+            {"final": {"tests": []}, "input_tokens": 2, "output_tokens": 2},
+        ]
+    )
+    result, diagnostics = run_agent_loop(
+        lambda messages, output_limit: next(responses),
+        initial_messages=[],
+        mcp_client=MCPClient(),
+        limits=AgentLimits(total_token_budget=30),
+    )
+    assert result == {"tests": []}
+    assert diagnostics.stop_reason == "completed"
+    assert diagnostics.steps == 3
+
+
+def test_agent_loop_stops_after_bounded_missing_native_tool_retry():
+    calls = []
+
+    def model(messages, output_limit):
+        calls.append(messages)
+        return {
+            "message": {"role": "assistant", "content": "reasoning"},
+            "native_tool_call_required": True,
+            "native_tool_call_retryable": len(calls) == 1,
+            "input_tokens": 1,
+            "output_tokens": 1,
+        }
+
+    result, diagnostics = run_agent_loop(
+        model,
+        initial_messages=[],
+        mcp_client=MCPClient(),
+        limits=AgentLimits(total_token_budget=20),
+    )
+    assert result is None
+    assert diagnostics.stop_reason == "native_tool_call_missing"
+    assert len(calls) == 2
 
 
 def test_generated_fixture_remains_python_parseable():

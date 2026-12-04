@@ -71,6 +71,12 @@ def run_agent_loop(
                 )
             continue
 
+        if response.get("native_tool_call_required"):
+            if response.get("native_tool_call_retryable"):
+                continue
+            diagnostics.stop_reason = "native_tool_call_missing"
+            break
+
         candidate = response.get("final", response)
         valid, value = validate_final_scenarios(candidate)
         if valid and isinstance(value, dict):
