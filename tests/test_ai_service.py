@@ -930,7 +930,11 @@ def test_final_tool_context_uses_compact_mcp_evidence_once():
             "tool_call_id": "call-1",
             "name": "analyze_page",
             "content": json.dumps(
-                {"ok": True, "result": analysis, "_mcp": {"transport": "stdio"}}
+                {
+                    "ok": True,
+                    "result": {"evidence": analysis},
+                    "_mcp": {"transport": "stdio"},
+                }
             ),
         },
     ]
@@ -949,10 +953,78 @@ def test_final_tool_context_uses_compact_mcp_evidence_once():
         )
 
     messages = post.call_args.kwargs["json"]["messages"]
-    assert "page" not in json.loads(messages[1]["content"])
+    final_prompt = json.loads(messages[1]["content"])
+    assert "page" in final_prompt
+    assert analysis["elements"][0]["element_id"] in {
+        item["element_id"] for item in final_prompt["page"]["elements"]
+    }
     assert "long reasoning" not in messages[2].get("content", "")
     assert "_mcp" not in messages[3]["content"]
     assert len(messages[3]["content"]) < len(tool_messages[1]["content"])
+
+
+def test_hidden_and_honeypot_controls_are_not_exposed_as_actionable_evidence():
+    analysis = parse_html(
+        """
+        <input id="hidden-by-css" type="text" style="display: none">
+        <input id="trap-field" type="text" name="bot-field">
+        <label for="name">Name</label><input id="name" type="text">
+        """,
+        "https://example.com/form",
+    )
+
+    ids = {element["html_id"] for element in analysis["elements"]}
+    assert ids == {"name"}
+    compact_ids = {
+        element["element_id"] for element in ai_service._compact_evidence(analysis)["elements"]
+    }
+    assert compact_ids == {analysis["elements"][0]["element_id"]}
+
+
+def test_external_form_submission_is_rejected_without_configuration():
+    analysis = parse_html(
+        """
+        <form action="https://payments.example/submit">
+          <label for="name">Name</label><input id="name" required>
+          <button type="submit">Send</button>
+        </form>
+        """,
+        "https://example.com/form",
+    )
+    submit_id = next(
+        item["element_id"] for item in analysis["elements"]
+        if item.get("role") == "button"
+    )
+    rejected = Counter()
+    cleaned = sanitize_tests(
+        [{
+            "type": "functional",
+            "title": "Submit external form",
+            "actions": [{"op": "click", "element_id": submit_id}],
+            "assertions": [{"op": "expect_still_on_page"}],
+        }],
+        analysis,
+        ["functional"],
+        rejection_reasons=rejected,
+    )
+    assert cleaned == []
+    assert rejected["unconfigured_third_party_form"] == 1
+
+
+def test_multiple_select_assertion_uses_to_have_values():
+    analysis = parse_html(
+        """
+        <label for="colors">Colors</label>
+        <select id="colors" multiple>
+          <option value="red">Red</option>
+          <option value="blue">Blue</option>
+        </select>
+        """,
+        "https://example.com/select",
+    )
+    tests = deterministic_tests(analysis, ["functional"], max_tests=8)
+    code = render_playwright_code(tests, analysis)
+    assert "to_have_values" in code
 
 
 def test_configured_login_outcome_runs_with_environment_guard_instead_of_unconditional_skip():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
@@ -456,6 +457,8 @@ def _extract_element(
         href = (tag.get("href") or "").strip()
         if not href or href.lower().startswith(("javascript:", "mailto:", "tel:")):
             return None
+    if _is_static_hidden_or_honeypot(tag):
+        return None
 
     field_type = _field_type(tag)
     role = _role_for(tag, field_type)
@@ -527,6 +530,21 @@ def _extract_element(
     else:
         item["value"] = _clean_text(tag.get("value") or "", 80)
     return item
+
+
+def _is_static_hidden_or_honeypot(tag: Tag) -> bool:
+    if tag.has_attr("hidden") or str(tag.get("aria-hidden") or "").lower() == "true":
+        return True
+    style = str(tag.get("style") or "").replace(" ", "").lower()
+    if "display:none" in style or "visibility:hidden" in style:
+        return True
+    marker = " ".join(
+        str(tag.get(attribute) or "")
+        for attribute in ("id", "name", "class", "data-testid", "data-test", "data-qa")
+    ).lower()
+    return bool(
+        re.search(r"\b(?:honeypot|honey-pot|bot-field|trap-field|anti-bot)\b", marker)
+    )
 
 
 def unique_locator(tag: Tag, soup: BeautifulSoup) -> dict[str, Any]:

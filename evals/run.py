@@ -179,6 +179,8 @@ def _live_fixture(query: dict[str, Any]) -> dict[str, Any]:
     summary = result["summary"]
     tests = result["tests"]
     metrics = _scenario_metrics(tests, query.get("evidence_refs", []))
+    raw_ai_tests = int(summary.get("raw_ai_tests") or 0)
+    accepted_ai_scenarios = int(summary.get("accepted_ai_scenarios") or 0)
     passed = code_valid and metrics["scenario_correctness"] > 0
     if query["id"] == "unsupported":
         passed = bool(summary.get("server_side_behavior_requires_configuration"))
@@ -187,6 +189,15 @@ def _live_fixture(query: dict[str, Any]) -> dict[str, Any]:
         "source": "agentic",
         "passed": passed,
         "expected_behavior": query["expected_behavior"],
+        "model": summary.get("model"),
+        "accepted_ai_scenarios": accepted_ai_scenarios,
+        "rejected_ai_tests": int(summary.get("rejected_ai_tests") or 0),
+        "ai_acceptance_rate": (
+            round(accepted_ai_scenarios / raw_ai_tests, 3)
+            if raw_ai_tests
+            else None
+        ),
+        "rejection_reasons": summary.get("rejection_reasons") or {},
         "python_syntax": code_valid,
         "refusal_correctness": bool(summary.get("server_side_behavior_requires_configuration"))
         if query["id"] == "unsupported"
@@ -288,10 +299,17 @@ def _report(mode: str, cases: list[dict[str, Any]], *, model_calls: int) -> dict
     latencies = [c["latency_seconds"] for c in cases if c.get("latency_seconds") is not None]
     inputs = [c["input_tokens"] for c in cases if isinstance(c.get("input_tokens"), int)]
     outputs = [c["output_tokens"] for c in cases if isinstance(c.get("output_tokens"), int)]
+    models = sorted(
+        {
+            str(case["model"])
+            for case in cases
+            if case.get("model")
+        }
+    )
     return {
         "evaluation_date": time.strftime("%Y-%m-%d"),
         "mode": mode,
-        "model": "qwen3:4b" if mode == "live" else None,
+        "model": models[0] if len(models) == 1 else models or None,
         "revision": _revision(),
         "working_tree": _working_tree(),
         "cases": cases,

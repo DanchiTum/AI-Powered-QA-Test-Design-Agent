@@ -1,6 +1,6 @@
 # AI-Powered QA Test Design Agent
 
-A Flask application that analyzes a public website's static HTML and creates useful Functional and/or Negative Playwright test scenarios. The local application uses AI-assisted scenario generation with Ollama `qwen3:4b`, validated against extracted page evidence. Hybrid generation supplements accepted AI scenarios with deterministic rule-based scenarios where useful. Python then renders the accepted plans into Playwright code using deterministic templates.
+A Flask application that analyzes a public website's static HTML and creates useful Functional and/or Negative Playwright test scenarios. The local application uses AI-assisted scenario generation with Ollama `qwen3:4b-instruct`, validated against extracted page evidence. Hybrid generation supplements accepted AI scenarios with deterministic rule-based scenarios where useful. Python then renders the accepted plans into Playwright code using deterministic templates.
 
 The model does not write or execute Python. Generated tests are shown for review and downloaded to the user's computer; the Flask server never executes generated test code. This is a local, free application and does not require API keys or paid AI services.
 
@@ -21,7 +21,7 @@ The number of scenarios is determined from supported page evidence and behavior 
 
 - Python 3.11+
 - Flask 3.0.3
-- Local Ollama with `qwen3:4b`
+- Local Ollama with `qwen3:4b-instruct` (the previous `qwen3:4b` Thinking model remains experimental)
 - Requests and Beautiful Soup for static website retrieval and analysis
 - Playwright and pytest-playwright for generated browser tests
 - pytest for the internal regression suite
@@ -40,7 +40,7 @@ Browser UI
   -> browser results, copy, and download
 ```
 
-The UI sends the target URL and selected test types. Flask fetches only static HTML through the analyzer's network-safety checks. In Hybrid mode, `ai_service.py` sends compact evidence to the configured Ollama endpoint using `qwen3:4b`; the model returns structured actions and assertions, not source code. The service validates these against the page evidence, supplements missing supported coverage with rules, and renders Python from trusted templates. Generated code is syntax-checked but not run by Flask.
+The UI sends the target URL and selected test types. Flask fetches only static HTML through the analyzer's network-safety checks. In Hybrid mode, `ai_service.py` sends compact evidence to the configured Ollama endpoint using `qwen3:4b-instruct`; the model returns structured actions and assertions, not source code. The service validates these against the page evidence, supplements missing supported coverage with rules, and renders Python from trusted templates. Generated code is syntax-checked but not run by Flask.
 
 The UI automatically uses Hybrid generation and the Standard depth default. Direct API callers may provide optional generation-mode or test-requirement fields; the frontend does not show these advanced settings. Credentials are not sent to Ollama. Generated tests that need configured credentials read them from environment variables at test execution time.
 
@@ -94,7 +94,7 @@ Current deployment: <https://144.24.165.137>.
 3. Pull the local model once:
 
    ```powershell
-   ollama pull qwen3:4b
+   ollama pull qwen3:4b-instruct
    ```
 
    Ensure Ollama is running. If it is not already running as a service, start it with `ollama serve` in a separate terminal. Keep its default local endpoint private; do not expose port `11434` to the public internet.
@@ -142,7 +142,7 @@ Then activate it and fetch the model:
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl restart ollama
-ollama pull qwen3:4b
+ollama pull qwen3:4b-instruct
 ```
 
 Create the application environment file and keep it readable only by the service account:
@@ -239,9 +239,9 @@ sudo systemctl reload nginx
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | Local Ollama endpoint; only localhost and loopback addresses are accepted |
-| `OLLAMA_MODEL` | `qwen3:4b` | Local model name |
+| `OLLAMA_MODEL` | `qwen3:4b-instruct` | Primary local model name |
 | `OLLAMA_TIMEOUT` | `180` | Per-request timeout in seconds |
-| `OLLAMA_GENERATION_DEADLINE` | `120` | Overall generation deadline in seconds |
+| `OLLAMA_GENERATION_DEADLINE` | `180` | Overall generation deadline in seconds |
 | `OLLAMA_NUM_PREDICT` | `512` | Requested output-token limit; the service clamps it to 256–768 |
 | `MAX_REQUEST_BODY_BYTES` | `16384` | Maximum Flask request body size; cannot be configured above 16 KiB |
 | `GENERATION_RATE_LIMIT` | `3` | Generation requests allowed per client per rate-limit window |

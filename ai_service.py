@@ -24,7 +24,7 @@ import requests
 from website_analyzer import catalog_by_id
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
-DEFAULT_MODEL = "qwen3:4b"
+DEFAULT_MODEL = "qwen3:4b-instruct"
 DEFAULT_TIMEOUT = 180
 DEFAULT_GENERATION_DEADLINE = 120
 MIN_REPAIR_BUDGET = 45
@@ -51,6 +51,7 @@ SUPPORTED_ACTION_OPS = (
     "type",
     "set_file",
 )
+
 MODEL_ACTION_OPS = ("fill", "clear", "type", "check", "uncheck", "select_option")
 
 SUPPORTED_ASSERTION_OPS = (
@@ -256,14 +257,35 @@ def _compact_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any
                 "tool_call_id": message.get("tool_call_id"),
                 "name": message.get("name"),
                 "content": json.dumps(
-                    {"ok": bool(value.get("ok")) if isinstance(value, dict) else False,
-                     "result": {"evidence": evidence}},
+                    {
+                        "ok": bool(value.get("ok")) if isinstance(value, dict) else False,
+                        "result": {"evidence_in_page_prompt": bool(evidence)},
+                    },
                     ensure_ascii=True,
                     separators=(",", ":"),
                 ),
             }
         )
     return compacted
+
+
+def _tool_evidence(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for message in reversed(messages):
+        if message.get("role") != "tool":
+            continue
+        content = message.get("content")
+        try:
+            value = json.loads(content) if isinstance(content, str) else content
+        except json.JSONDecodeError:
+            continue
+        result = value.get("result") if isinstance(value, dict) else None
+        if isinstance(result, dict):
+            evidence = result.get("evidence")
+            if isinstance(evidence, dict):
+                return _compact_evidence(evidence)
+            if isinstance(result.get("elements"), list):
+                return _compact_evidence(result)
+    return None
 
 
 def _build_tool_context(
@@ -1279,6 +1301,16 @@ def _validate_scenario_semantics(
         if not eid:
             continue
         element = catalog.get(eid, {})
+        if _device_group(element) == "mobile" and any(
+            _device_group(catalog.get(other.get("element_id") or "", {})) == "desktop"
+            for other in actions
+        ):
+            return "mutually_exclusive_device_controls"
+        if _device_group(element) == "desktop" and any(
+            _device_group(catalog.get(other.get("element_id") or "", {})) == "mobile"
+            for other in actions
+        ):
+            return "mutually_exclusive_device_controls"
         later_assertions = [
             assertion
             for assertion in assertions
@@ -1381,6 +1413,25 @@ def _is_form_submit_button(element: dict[str, Any], form_indexes: set[int]) -> b
         and element.get("form_index") is not None
         and element.get("form_index") in form_indexes
     )
+
+
+def _same_origin_form(form: dict[str, Any], page_url: str) -> bool:
+    action = str(form.get("action") or "")
+    action_host = urlparse(action).netloc.lower()
+    page_host = urlparse(page_url).netloc.lower()
+    return not action_host or action_host == page_host
+
+
+def _device_group(element: dict[str, Any]) -> str:
+    marker = " ".join(
+        str(element.get(key) or "")
+        for key in ("element_id", "html_id", "name", "label", "text", "placeholder")
+    ).lower()
+    if re.search(r"\b(?:mobile|phone|tablet)\b", marker):
+        return "mobile"
+    if re.search(r"\b(?:desktop|laptop|computer)\b", marker):
+        return "desktop"
+    return ""
 
 
 def deterministic_tests(
@@ -2127,7 +2178,7 @@ def deterministic_tests(
 
         # Submit one evidenced form only when its unknown server outcome is marked.
         for form in forms:
-            submit_id = _safe_submit_id(form, catalog)
+            submit_id = _safe_submit_id(form, catalog, page_url)
             fields = [f for f in (form.get("inputs") or []) if not f.get("disabled") and not f.get("readonly")]
             if not fields or not submit_id:
                 continue
@@ -2230,7 +2281,7 @@ def deterministic_tests(
 
     if "negative" in allowed:
         for form in forms:
-            submit_id = _safe_submit_id(form, catalog)
+            submit_id = _safe_submit_id(form, catalog, page_url)
             novalidate = bool(form.get("novalidate"))
             form_fields = form.get("inputs") or []
 
@@ -2624,7 +2675,7 @@ def _chat(
     include_tools: bool = True,
 ) -> dict[str, Any]:
     ollama_url = _require_local_ollama_url(ollama_url)
-    compact = _compact_evidence(analysis)
+    compact = _tool_evidence(tool_messages or []) or _compact_evidence(analysis)
     covered_summary = [
         {
             "type": item.get("type"),
@@ -2671,9 +2722,6 @@ def _chat(
         user_prompt["requirements"] = _redact_test_requirements(test_requirements)
     if feedback:
         user_prompt["repair"] = (feedback or [])[:5]
-    if tool_messages:
-        user_prompt.pop("page", None)
-
     system_prompt = (
         f"Return at most {desired_count} distinct, simple scenarios in compact JSON. "
         "Each scenario should cover one evidenced behavior, use only listed IDs and "
@@ -3361,6 +3409,9 @@ def _parse_model_json(content: str) -> dict[str, Any]:
 
 
 def _compact_evidence(analysis: dict[str, Any]) -> dict[str, Any]:
+    nested_evidence = analysis.get("evidence")
+    if isinstance(nested_evidence, dict):
+        analysis = nested_evidence
     compact_elements = []
     elements = analysis.get("elements") or []
     supported_roles = {"textbox", "password", "email", "select", "checkbox", "radio"}
@@ -3370,6 +3421,8 @@ def _compact_evidence(analysis: dict[str, Any]) -> dict[str, Any]:
         if el.get("role") in supported_roles
         and not el.get("disabled")
         and not el.get("readonly")
+        and not el.get("hidden")
+        and not el.get("honeypot")
     ]
     for el in controls[:20]:
         entry: dict[str, Any] = {
@@ -3393,6 +3446,7 @@ def _compact_evidence(analysis: dict[str, Any]) -> dict[str, Any]:
         if el.get("role") == "radio" and el.get("group"):
             entry["group"] = el["group"]
         if el.get("role") == "select":
+            entry["multiple"] = bool(el.get("multiple"))
             entry["options"] = [
                 {
                     key: option.get(key)
@@ -3404,10 +3458,31 @@ def _compact_evidence(analysis: dict[str, Any]) -> dict[str, Any]:
             entry["selected"] = el.get("selected") or ""
         compact_elements.append(entry)
 
+    compact_forms = []
+    for form in (analysis.get("forms") or [])[:8]:
+        action = str(form.get("action") or "")
+        page_url = str(analysis.get("url") or "")
+        action_host = urlparse(action).netloc.lower()
+        page_host = urlparse(page_url).netloc.lower()
+        compact_forms.append(
+            {
+                "form_index": form.get("form_index"),
+                "element_ids": list(form.get("element_ids") or [])[:20],
+                "method": form.get("method") or "get",
+                "action_origin": (
+                    "same_origin"
+                    if not action_host or action_host == page_host
+                    else "external"
+                ),
+                "submit_element_id": form.get("submit_element_id") or "",
+            }
+        )
     return {
+        "url": analysis.get("url") or "",
         "title": analysis.get("title") or "",
         "headings": (analysis.get("headings") or [])[:3],
         "elements": compact_elements,
+        "forms": compact_forms,
     }
 
 
@@ -3516,6 +3591,11 @@ def _sanitize_actions(
                 label_text = f"{el.get('text') or ''} {el.get('label') or ''}".lower()
                 if any(word in label_text for word in DESTRUCTIVE_KEYWORDS):
                     return None, flags
+                if role == "button" and _is_form_submit_button(el, set(form_map)):
+                    form = form_map.get(el.get("form_index"))
+                    if form and not _same_origin_form(form, page_url):
+                        flags["rejection_reason"] = "unconfigured_third_party_form"
+                        return None, flags
                 if role == "button" and _is_form_submit_button(el, set(form_map)):
                     flags["submitted"] = True
                 cleaned.append({"op": "click", "element_id": eid})
@@ -5106,6 +5186,11 @@ def _render_assertion_line(assertion: dict[str, Any], catalog: dict[str, dict[st
             return f"expect({loc_expr}).to_have_value({val.lower()})"
         return f"expect({loc_expr}).to_have_value({_py_str(val)})"
     if op == "expect_selected_option":
+        if catalog[assertion["element_id"]].get("multiple"):
+            return (
+                f"expect({loc_expr}).to_have_values("
+                f"[{_py_str(assertion.get('value') or '')}])"
+            )
         return f"expect({loc_expr}).to_have_value({_py_str(assertion.get('value') or '')})"
     if op == "expect_file_name":
         raise ValueError("File name assertions must use the browser File API renderer.")
@@ -5133,7 +5218,13 @@ def _required_env_vars(actions: list[dict[str, Any]]) -> list[str]:
     return vars_found
 
 
-def _safe_submit_id(form: dict[str, Any], catalog: dict[str, dict[str, Any]]) -> str:
+def _safe_submit_id(
+    form: dict[str, Any],
+    catalog: dict[str, dict[str, Any]],
+    page_url: str,
+) -> str:
+    if not _same_origin_form(form, page_url):
+        return ""
     for btn in form.get("buttons") or []:
         eid = btn.get("element_id")
         if (

@@ -8,4 +8,9 @@
 - MCP Inspector CLI was verified with `tools/list` and a real
   `tools/call analyze_page` against the public checkbox fixture. No MCP port
   was exposed.
-- No cloud provider run is claimed; no paid API is required.
+- No paid model API is required; the documented Oracle run uses local Ollama.
+- The primary production model is `qwen3:4b-instruct` (ID `0edcdef34593`).
+  The prior Thinking model `qwen3:4b` (ID `359d7dd4bcda`) remains experimental.
+- AI scenario semantic acceptance is not guaranteed: recent production
+  samples showed low acceptance and truthful deterministic fallback remains
+  necessary. Static HTML cannot establish dynamic application outcomes.
