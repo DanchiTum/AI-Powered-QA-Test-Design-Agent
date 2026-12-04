@@ -37,7 +37,7 @@ repository's Python 3.11/Flask structure. Statuses mean **verified**,
 | Model-call tracing and token/time accounting | `docs/traces/`, `docs/cost.md` | Partial; cache metrics are not reported by Ollama and browser execution is separate. |
 | Efficiency and limitations analysis | `docs/cost.md`, `docs/limits.md` | Verified for measured Oracle/local runs. |
 | Local and cloud model profile contract | `src/models.py`, `docs/decisions.md` | Partial; local Ollama is verified, cloud profile is explicitly disabled and untested. |
-| Reproducible installation and CI commands | `README.md`, `AGENTS.md`, `.github/workflows/ci.yml` | Verified in repository environment; a fresh external clone is not claimed here. |
+| Reproducible installation and CI commands | `README.md`, `AGENTS.md`, `.github/workflows/ci.yml` | Verified in the separate Python 3.11 clean clone at final candidate revision. |
 | MCP Inspector `tools/list` and `tools/call` | `docs/architecture.md`, `docs/limits.md` | Verified in prior recorded evidence; command output is sanitized. |
 | Secrets and personal-data handling | `.gitignore`, `AGENTS.md`, `docs/autonomy-log.md` | Verified by policy and repository scan; no secret values are printed. |
 | Instructor approval/public defense | — | Unverified; no approval is claimed. |
