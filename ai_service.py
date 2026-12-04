@@ -2884,8 +2884,10 @@ def _chat_with_tools(
         "false",
         "no",
     }
+    native_retry_available = True
 
     def model_call(messages: list[dict[str, Any]], output_limit: int) -> dict[str, Any]:
+        nonlocal native_retry_available
         if not messages:
             if not native_tools:
                 raw = _chat(
@@ -2907,6 +2909,10 @@ def _chat_with_tools(
                 timeout=kwargs["timeout"],
                 output_tokens=output_limit,
             )
+            has_tool_call = bool(raw.get("tool_calls"))
+            retryable = not has_tool_call and native_retry_available
+            if not has_tool_call:
+                native_retry_available = False
             append_trace(
                 run_id=run_id,
                 model=raw["_model"],
@@ -2917,13 +2923,15 @@ def _chat_with_tools(
                 },
                 stop_reason=raw["_diagnostics"].get("completion_reason"),
                 tool_calls=raw.get("tool_calls"),
-                validation="tool_request" if raw.get("tool_calls") else "tool_request_missing",
+                validation="tool_request" if has_tool_call else "tool_request_missing",
             )
             return {
                 "message": raw.get("_message", {}),
                 "input_tokens": raw["_usage"].get("input"),
                 "output_tokens": raw["_usage"].get("output"),
                 "stop_reason": raw["_diagnostics"].get("completion_reason"),
+                "native_tool_call_required": True,
+                "native_tool_call_retryable": retryable,
             }
         tool_messages = [
             item for item in messages
@@ -2972,7 +2980,10 @@ def _chat_with_tools(
         raise AIServiceError(
             "The local model did not produce a native MCP tool call.",
             "malformed_ai_response",
-            {"agent_stop_reason": diagnostics.stop_reason},
+            {
+                "agent_stop_reason": diagnostics.stop_reason,
+                "repairable": False,
+            },
         )
     if result is None:
         raise AIServiceError(
@@ -3013,7 +3024,7 @@ def _native_tool_request(
     ollama_url = _require_local_ollama_url(ollama_url)
     url = str(analysis.get("url") or "")
     prompt = (
-        "Call the analyze_page function now. Return a native tool call only; "
+        "Call the analyze_page function exactly once now. Return a native tool call only; "
         "do not explain the call and do not return JSON prose. "
         f"The public page URL is: {url}"
     )
@@ -3025,14 +3036,17 @@ def _native_tool_request(
         "messages": [
             {
                 "role": "system",
-                "content": "You are a tool-using QA planner. You must call the available function.",
+                "content": (
+                    "You are a tool-using QA planner. You must call the available "
+                    "function exactly once."
+                ),
             },
             {"role": "user", "content": prompt},
         ],
         "options": {
             "temperature": 0,
             "num_ctx": 1024,
-            "num_predict": min(max(128, output_tokens), 256),
+            "num_predict": min(max(512, output_tokens), 768),
         },
     }
     started = time.monotonic()
