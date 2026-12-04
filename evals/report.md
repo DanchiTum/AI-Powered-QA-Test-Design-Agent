@@ -7,7 +7,7 @@ not performed by Flask; any execution metric is reported separately.
 ## Corrected offline run
 
 - Date: 2026-12-04
-- Source revision: `ea91ea1`
+- Source revision: `ac984cc`
 - Working tree: clean in the separate Python 3.11 candidate clone
 - Model/API calls: 0
 - Result: **10/10 passed**
