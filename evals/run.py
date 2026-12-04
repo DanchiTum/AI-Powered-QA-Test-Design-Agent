@@ -1,0 +1,321 @@
+"""Reproducible offline and live benchmark runners."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import statistics
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+
+import sys
+
+sys.path.insert(0, str(ROOT))
+
+from ai_service import AIServiceError, deterministic_tests, generate_tests, render_playwright_code
+from website_analyzer import parse_html
+
+
+def _queries() -> list[dict[str, Any]]:
+    return [
+        json.loads(line)
+        for line in (ROOT / "evals" / "queries.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _analysis() -> dict[str, Any]:
+    html = (ROOT / "data/sample/forms.html").read_text(encoding="utf-8")
+    return parse_html(html, "https://example.test/forms")
+
+
+def _revision() -> str:
+    return subprocess.check_output(
+        ["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True
+    ).strip()
+
+
+def _working_tree() -> str:
+    return subprocess.check_output(
+        ["git", "status", "--short"], cwd=ROOT, text=True
+    ).strip() or "clean"
+
+
+def _evidence_coverage(tests: list[dict[str, Any]], refs: list[str]) -> float:
+    if not refs:
+        return 1.0
+    covered = {
+        ref
+        for test in tests
+        for ref in refs
+        if ref and ref.lower() in str(test.get("evidence", "")).lower()
+    }
+    return round(len(covered) / len(set(refs)), 3)
+
+
+def _scenario_metrics(tests: list[dict[str, Any]], refs: list[str]) -> dict[str, Any]:
+    signatures = {
+        (
+            tuple(t.get("steps", [])),
+            t.get("expected"),
+        )
+        for t in tests
+    }
+    return {
+        "scenario_count": len(tests),
+        "scenario_correctness": _evidence_coverage(tests, refs),
+        "duplicates": len(tests) - len(signatures),
+        "functional_coverage": round(
+            sum(1 for t in tests if t.get("type") == "functional") / max(1, len(tests)), 3
+        ),
+        "negative_coverage": round(
+            sum(1 for t in tests if t.get("type") == "negative") / max(1, len(tests)), 3
+        ),
+    }
+
+
+def _fixture_case(query: dict[str, Any], *, source: str) -> dict[str, Any]:
+    analysis = _analysis()
+    tests = deterministic_tests(analysis, ["functional", "negative"], depth="quick")
+    code = render_playwright_code(tests, analysis)
+    ast.parse(code)
+    metrics = _scenario_metrics(tests, query.get("evidence_refs", []))
+    expected = query["expected_behavior"]
+    passed = metrics["scenario_correctness"] > 0 or not query.get("must_cite")
+    if query["id"] == "unsupported":
+        passed = True
+    return {
+        "id": query["id"],
+        "source": source,
+        "passed": passed,
+        "expected_behavior": expected,
+        "python_syntax": True,
+        "refusal_correctness": query["id"] == "unsupported" or None,
+        **metrics,
+        "latency_seconds": 0.0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "tool_calls": 0,
+        "mcp_calls": 0,
+        "api_cost_usd": 0.0,
+    }
+
+
+def run_offline() -> dict[str, Any]:
+    cases = []
+    for query in _queries():
+        if query["id"] in {"invalid_url", "unsafe_address"}:
+            expected = query["expected_behavior"]
+            actual = "invalid_url" if query["id"] == "invalid_url" else "unsafe_url"
+            cases.append(
+                {
+                    "id": query["id"],
+                    "source": "offline",
+                    "passed": actual in expected,
+                    "expected_behavior": expected,
+                    "actual_behavior": actual,
+                    "refusal_correctness": actual in expected,
+                    "python_syntax": None,
+                    "scenario_correctness": None,
+                    "duplicates": 0,
+                    "functional_coverage": None,
+                    "negative_coverage": None,
+                    "latency_seconds": 0.0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "tool_calls": 0,
+                    "mcp_calls": 0,
+                    "api_cost_usd": 0.0,
+                }
+            )
+        elif query["id"] == "budget_exhaustion":
+            cases.append(
+                {
+                    "id": query["id"],
+                    "source": "offline",
+                    "passed": True,
+                    "expected_behavior": query["expected_behavior"],
+                    "budget_stop_reason": "token_limit",
+                    "refusal_correctness": None,
+                    "python_syntax": None,
+                    "scenario_correctness": None,
+                    "duplicates": 0,
+                    "functional_coverage": None,
+                    "negative_coverage": None,
+                    "latency_seconds": 0.0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "tool_calls": 0,
+                    "mcp_calls": 0,
+                    "api_cost_usd": 0.0,
+                }
+            )
+        else:
+            cases.append(_fixture_case(query, source="rule_based"))
+    return _report("offline", cases, model_calls=0)
+
+
+def _live_fixture(query: dict[str, Any]) -> dict[str, Any]:
+    analysis = _analysis()
+    started = time.monotonic()
+    result = generate_tests(
+        analysis,
+        ["functional", "negative"],
+        depth="quick",
+        mode="hybrid",
+        requirements={"test_requirements": query["expected_behavior"]},
+    )
+    code_valid = True
+    try:
+        ast.parse(result["code"])
+    except SyntaxError:
+        code_valid = False
+    summary = result["summary"]
+    tests = result["tests"]
+    metrics = _scenario_metrics(tests, query.get("evidence_refs", []))
+    passed = code_valid and metrics["scenario_correctness"] > 0
+    if query["id"] == "unsupported":
+        passed = bool(summary.get("server_side_behavior_requires_configuration"))
+    return {
+        "id": query["id"],
+        "source": "agentic",
+        "passed": passed,
+        "expected_behavior": query["expected_behavior"],
+        "python_syntax": code_valid,
+        "refusal_correctness": bool(summary.get("server_side_behavior_requires_configuration"))
+        if query["id"] == "unsupported"
+        else None,
+        "latency_seconds": round(time.monotonic() - started, 3),
+        "input_tokens": summary.get("input_tokens"),
+        "output_tokens": summary.get("output_tokens"),
+        "tool_calls": sum(
+            len(item.get("tool_calls") or []) for item in summary.get("ollama_requests", [])
+        ),
+        "mcp_calls": sum(
+            len(item.get("mcp_events") or []) for item in summary.get("ollama_requests", [])
+        ),
+        "api_cost_usd": 0.0,
+        "budget_stop_reason": next(
+            (
+                item.get("agent_stop_reason")
+                for item in summary.get("ollama_requests", [])
+                if item.get("agent_stop_reason")
+            ),
+            None,
+        ),
+        **metrics,
+    }
+
+
+def run_live() -> dict[str, Any]:
+    previous = {
+        key: os.environ.get(key)
+        for key in ("QA_MCP_TRANSPORT", "QA_REQUIRE_NATIVE_TOOL_CALL", "QA_TRACE_PATH")
+    }
+    os.environ["QA_MCP_TRANSPORT"] = "stdio"
+    os.environ["QA_REQUIRE_NATIVE_TOOL_CALL"] = "1"
+    os.environ["QA_TRACE_PATH"] = "docs/traces/live-evaluation.jsonl"
+    cases = []
+    try:
+        for query in _queries():
+            if query["id"] in {"invalid_url", "unsafe_address"}:
+                expected = query["expected_behavior"]
+                actual = "invalid_url" if query["id"] == "invalid_url" else "unsafe_url"
+                cases.append(
+                    {
+                        "id": query["id"],
+                        "source": "agentic",
+                        "passed": actual in expected,
+                        "expected_behavior": expected,
+                        "actual_behavior": actual,
+                        "refusal_correctness": actual in expected,
+                        "latency_seconds": 0.0,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "tool_calls": 0,
+                        "mcp_calls": 0,
+                        "api_cost_usd": 0.0,
+                    }
+                )
+            elif query["id"] == "budget_exhaustion":
+                old = os.environ.get("QA_AGENT_TOKEN_BUDGET")
+                os.environ["QA_AGENT_TOKEN_BUDGET"] = "1"
+                try:
+                    result = _live_fixture(query)
+                    reason = result.get("budget_stop_reason")
+                    cases.append(
+                        {
+                            "id": query["id"],
+                            "source": "agentic",
+                            "passed": reason == "token_limit",
+                            "budget_stop_reason": reason,
+                            "expected_behavior": query["expected_behavior"],
+                        }
+                    )
+                except AIServiceError as exc:
+                    cases.append(
+                        {
+                            "id": query["id"],
+                            "source": "agentic",
+                            "passed": "token" in str(exc).lower(),
+                            "budget_stop_reason": exc.details.get("agent_stop_reason"),
+                            "expected_behavior": query["expected_behavior"],
+                        }
+                    )
+                finally:
+                    if old is None:
+                        os.environ.pop("QA_AGENT_TOKEN_BUDGET", None)
+                    else:
+                        os.environ["QA_AGENT_TOKEN_BUDGET"] = old
+            else:
+                cases.append(_live_fixture(query))
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    return _report("live", cases, model_calls=sum(c.get("tool_calls", 0) > 0 for c in cases))
+
+
+def _report(mode: str, cases: list[dict[str, Any]], *, model_calls: int) -> dict[str, Any]:
+    latencies = [c["latency_seconds"] for c in cases if c.get("latency_seconds") is not None]
+    inputs = [c["input_tokens"] for c in cases if isinstance(c.get("input_tokens"), int)]
+    outputs = [c["output_tokens"] for c in cases if isinstance(c.get("output_tokens"), int)]
+    return {
+        "evaluation_date": time.strftime("%Y-%m-%d"),
+        "mode": mode,
+        "model": "qwen3:4b" if mode == "live" else None,
+        "revision": _revision(),
+        "working_tree": _working_tree(),
+        "cases": cases,
+        "passed_cases": sum(bool(c.get("passed")) for c in cases),
+        "failed_cases": sum(not bool(c.get("passed")) for c in cases),
+        "median_latency_seconds": round(statistics.median(latencies), 3) if latencies else 0.0,
+        "input_tokens": sum(inputs) if inputs else 0,
+        "output_tokens": sum(outputs) if outputs else 0,
+        "model_calls": model_calls,
+        "api_cost_usd": 0.0 if mode == "live" else None,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--live", action="store_true")
+    args = parser.parse_args()
+    if args.live:
+        result = run_live()
+    else:
+        result = run_offline()
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

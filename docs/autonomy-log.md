@@ -1,0 +1,15 @@
+# Autonomy log
+
+This entry is written from the current session evidence and is not backdated.
+
+| Date | Action | Evidence |
+| --- | --- | --- |
+| 2026-11-30 | Created a recoverable worktree snapshot and local coursework branch. | Git commands in this session; snapshot directory is local and ignored. |
+| 2026-11-30 | Wrote the component specification before implementation. | `docs/specs/coursework-components.md`, commit `6570a8a`. |
+| 2026-11-30 | Implemented structured contracts, bounded loop, MCP tools, tests, and evaluation scaffolding. | Current worktree and passing pytest run. |
+| 2026-11-30 | Reconstructed and verified native Qwen tool selection, official MCP stdio transport, shared budgets, and live evaluation. | Live run: 10/10 cases, `docs/traces/live-evaluation.jsonl`, `mcp-calls.jsonl`, `validation.jsonl`. |
+
+No delegated agent action is claimed. The initial in-process MCP approach was
+corrected to an official stdio client after inspection; failed baseline cases and
+live repair/budget failures were retained in the measured reports rather than
+removed.

@@ -44,6 +44,38 @@ The UI sends the target URL and selected test types. Flask fetches only static H
 
 The UI automatically uses Hybrid generation and the Standard depth default. Direct API callers may provide optional generation-mode or test-requirement fields; the frontend does not show these advanced settings. Credentials are not sent to Ollama. Generated tests that need configured credentials read them from environment variables at test execution time.
 
+## Coursework completion
+
+This submission integrates the three selected course components into the existing
+workflow:
+
+- `src/structured.py` defines tool contracts, argument validation, allowlisted
+  dispatch, structured errors, and final-output checks.
+- `src/agent_loop.py` implements bounded custom steps, token accounting,
+  deadlines, tool-result continuation, and explicit stop reasons.
+- `src/mcp_server.py` exposes bounded `analyze_page`, `get_element_details`, and
+  `validate_test_scenarios` tools over a private in-process client and local
+  stdio transport.
+
+The Flask generation path invokes MCP evidence and validation while retaining
+the existing sanitizer, deterministic baseline, and trusted Playwright renderer.
+Model calls are traced to sanitized JSONL records under `docs/traces/` when
+enabled. Qwen3:4b remains the default local model; no paid or cloud API is
+required.
+
+Run the coursework checks:
+
+```powershell
+python -m pytest -q
+python evals/run.py --offline
+python -m src.mcp_server
+```
+
+The live end-to-end demonstration is `python evals/run.py --live`. MCP
+Inspector verification was performed with `tools/list` and
+`tools/call analyze_page`; current sanitized evidence is under `docs/traces/`.
+Current deployment: <https://144.24.165.137>.
+
 ## Local installation (Windows)
 
 1. Install Python 3.11 or newer and [Ollama for Windows](https://ollama.com/download).
