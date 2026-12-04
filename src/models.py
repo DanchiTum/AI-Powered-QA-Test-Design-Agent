@@ -13,6 +13,7 @@ class ModelProfile:
     endpoint: str
     model_id: str = ""
     provider: str = "local"
+    enabled: bool = True
 
 
 LOCAL_PROFILE = ModelProfile(
@@ -29,9 +30,18 @@ EXPERIMENTAL_THINKING_PROFILE = ModelProfile(
     model_id="359d7dd4bcda",
 )
 
+DISABLED_CLOUD_PROFILE = ModelProfile(
+    name="cloud-disabled",
+    model="",
+    endpoint="",
+    provider="cloud",
+    enabled=False,
+)
+
 MODEL_REGISTRY = {
     LOCAL_PROFILE.name: LOCAL_PROFILE,
     EXPERIMENTAL_THINKING_PROFILE.name: EXPERIMENTAL_THINKING_PROFILE,
+    DISABLED_CLOUD_PROFILE.name: DISABLED_CLOUD_PROFILE,
 }
 
 

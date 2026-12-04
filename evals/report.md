@@ -1,26 +1,47 @@
 # Evaluation report
 
-Run `python evals/run.py --offline` for deterministic CI evaluation or
-`python evals/run.py --live` for the complete Qwen3:4b/MCP evaluation. The
-benchmark has ten controlled cases in `queries.jsonl`; it covers controls,
-constraints, refusals, SSRF input, and budget exhaustion.
+This report records the corrected evaluator in `evals/run.py`. The benchmark
+inputs and expectations remain in `evals/queries.jsonl`. Browser execution is
+not performed by Flask; any execution metric is reported separately.
 
-The offline runner measures the deterministic baseline and syntax validity
-without network access. Local Ollama metrics are recorded only when a live run
-is explicitly performed; unavailable token, latency, and API-cost values are
-reported as `null`, not zero. Browser execution is intentionally not performed
-by the Flask server.
+## Corrected offline run
 
-Measured offline run on 2026-11-30: 10 cases, 8 passed and 2 failed baseline
-cases (`checkbox` and `select` were not covered at quick depth), 0 model calls,
-and API cost `null`. The baseline preserved these failures.
+- Date: 2026-12-04
+- Source revision: `2a9cfce` plus working-tree changes
+- Working tree: dirty during implementation
+- Model/API calls: 0
+- Result: **10/10 passed**
+- Evidence coverage: 1.0 for the six fixture coverage cases and the
+  unsupported configuration case
+- Refusal cases: `invalid_url` -> `invalid_url`;
+  `unsafe_address` -> `unsafe_url`
+- Budget case: actual `src.agent_loop.run_agent_loop` call -> `token_limit`
+- Output tokens: 2 from the bounded budget probe
+- Local model API cost: null for offline; no model was called
 
-Measured live run on 2026-11-30 from source revision `741e5ea` with the
-coursework verification changes present in the working tree (committed as
-`6a8d252` afterward): 10/10 cases passed,
-median latency 50.017 seconds, 14,623 input tokens, 3,717 output tokens, seven
-model-backed cases, one native tool call per model-backed case, six MCP protocol
-events per model-backed case, and local model API cost `$0.00`. Every
-model-backed case produced valid Python; the budget case stopped with
-`token_limit`. Sanitized evidence is in `docs/traces/live-evaluation.jsonl`,
-`live-verification.jsonl`, `mcp-calls.jsonl`, and `validation.jsonl`.
+The evaluator now calls the real URL normalization/safety functions and the
+real bounded agent loop. It does not fabricate refusal or budget results.
+Evidence coverage is intentionally not presented as functional correctness.
+
+## Final local live evidence
+
+The final measured local live run used the returned model `qwen3:4b-instruct`,
+mandatory genuine native tool calls, and official MCP stdio. It passed 10/10
+cases, made seven native tool calls, recorded 98 MCP events, and measured
+22.505 seconds median latency, 9,345 input tokens, 2,323 output tokens, and
+`$0.00` local model API cost. Seven model-backed cases proposed 32 AI
+scenarios: 1 accepted (3.1%) and 31 rejected. Rejections were 26
+`unsupported_or_misordered_assertion` and 5
+`select_without_selected_value_assertion`. Deterministic fallback remained
+truthful where required.
+
+Sanitized final traces belong in separate local files such as
+`docs/traces/final-live-evaluation.jsonl` and
+`docs/traces/final/mcp-calls.jsonl`; regression traces use
+`docs/traces/test-runtime/` and are ignored.
+
+## Historical reports
+
+Earlier reports under `docs/testing-results.md` and prior trace files are
+preserved. Their measurements are not rewritten or presented as directly
+comparable to this corrected methodology.

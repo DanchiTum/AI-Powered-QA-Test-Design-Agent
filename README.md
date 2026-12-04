@@ -2,20 +2,29 @@
 
 A Flask application that analyzes a public website's static HTML and creates useful Functional and/or Negative Playwright test scenarios. The local application uses AI-assisted scenario generation with Ollama `qwen3:4b-instruct`, validated against extracted page evidence. Hybrid generation supplements accepted AI scenarios with deterministic rule-based scenarios where useful. Python then renders the accepted plans into Playwright code using deterministic templates.
 
+**Task:** turn bounded, public static-page evidence into reviewable QA scenarios.
+**User:** a QA engineer or developer testing a public page they are authorized to inspect.
+**Input:** one public HTTP(S) URL and one or more requested test types.
+**Output:** validated scenario JSON and deterministic Python/Playwright source for review and download.
+
+The three explicit boundaries are: **domain**—static public-page QA only, not complete application testing;
+**technical**—local Ollama, bounded MCP tools, no server-side browser execution, and allowlisted actions;
+**ethical/legal**—only authorized public read-only analysis, no credentials or third-party submissions.
+
 The model does not write or execute Python. Generated tests are shown for review and downloaded to the user's computer; the Flask server never executes generated test code. This is a local, free application and does not require API keys or paid AI services.
 
 ## Features
 
 - Simple UI: enter a website URL and select Functional Tests and/or Negative Tests.
 - Static HTML analysis of forms, inputs, labels, buttons, links, select options, and HTML validation constraints.
-- Automatic Hybrid generation with Qwen3:4b as the primary scenario source and rule-based supplementation when appropriate.
+- Automatic Hybrid generation with Qwen3:4b-instruct as the primary scenario source and rule-based supplementation when appropriate.
 - Semantic validation and deduplication across AI and rule-based scenarios; unsupported or contradictory plans are rejected.
 - Deterministic Playwright code generation, unique selectors, initial navigation, scenario origins, and generation diagnostics.
 - Copy and download the generated Python tests from the results view.
 - SSRF, unsafe redirect, private-address, and NAT64 protections when fetching target pages.
 - Optional API-only generation requirements for explicit server-side outcomes. These controls are not exposed in the simple UI.
 
-The number of scenarios is determined from supported page evidence and behavior coverage. It is not a promise of complete website coverage or a fixed test count. Rule-based tests are identified as such and are not represented as AI-generated.
+The measurable success criterion is that every benchmark case must either satisfy its evidence/behavior expectation or produce the specified refusal/budget reason; this is useful because unsupported behavior must not be hidden by plausible-looking code. It is not a promise of complete website coverage or a fixed test count. Rule-based tests are identified as such and are not represented as AI-generated.
 
 ## Technology stack
 
@@ -60,12 +69,16 @@ workflow:
 The Flask generation path invokes MCP evidence and validation while retaining
 the existing sanitizer, deterministic baseline, and trusted Playwright renderer.
 Model calls are traced to sanitized JSONL records under `docs/traces/` when
-enabled. Qwen3:4b remains the default local model; no paid or cloud API is
-required.
+enabled. `qwen3:4b-instruct` is the primary local model and `qwen3:4b` is an
+experimental Thinking profile; no paid or cloud API is required, including on
+the Oracle deployment.
 
 Run the coursework checks:
 
 ```powershell
+python -m compileall -q src ai_service.py app.py
+python -m ruff check src evals
+python -m mypy src --follow-imports=skip
 python -m pytest -q
 python evals/run.py --offline
 python -m src.mcp_server
@@ -75,6 +88,33 @@ The live end-to-end demonstration is `python evals/run.py --live`. MCP
 Inspector verification was performed with `tools/list` and
 `tools/call analyze_page`; current sanitized evidence is under `docs/traces/`.
 Current deployment: <https://144.24.165.137>.
+
+For a clean-clone check, use a separate directory without copying `.env`,
+`.venv`, caches, or traces. On Windows:
+
+```powershell
+git clone https://github.com/DanchiTum/AI-Powered-QA-Test-Design-Agent.git qa-agent-clean
+Set-Location .\qa-agent-clean
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+```
+
+On Linux:
+
+```bash
+git clone https://github.com/DanchiTum/AI-Powered-QA-Test-Design-Agent.git qa-agent-clean
+cd qa-agent-clean
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+```
+
+Run the same compile, lint, typecheck, test, and offline-evaluation commands
+from the activated environment. A clean-clone run must not be described as
+live Ollama verification unless the local model is separately installed.
 
 ## Local installation (Windows)
 
@@ -291,9 +331,15 @@ python -m pytest -o addopts=''
 
 The internal tests cover the Flask API, static analyzer, semantic validator, deterministic code renderer, security protections, and frontend behavior. They use mocked Ollama/site responses and controlled fixtures; they are not a substitute for testing generated code against each target website.
 
-## Experimental results
+## Coursework verification
 
-The confirmed release measurements are documented in [docs/testing-results.md](docs/testing-results.md). They include the 84-test internal suite and 62 successfully executed generated tests across three complex websites. These results apply to the recorded runs only; they do not establish complete page or behavior coverage.
+The final coursework evidence is summarized in [docs/results.md](docs/results.md)
+and [evals/report.md](evals/report.md). The corrected offline benchmark is
+10/10. The latest recorded local live evaluation used genuine native tool calls
+and MCP stdio; its AI acceptance, rejection reasons, latency, token usage, and
+fallback metrics are reported separately. These are measured runs, not a claim
+of universal AI reliability. The historical report in
+[docs/testing-results.md](docs/testing-results.md) is preserved unchanged.
 
 ## Render and other public deployments
 

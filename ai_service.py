@@ -1087,6 +1087,31 @@ def sanitize_tests(
             requires_config = False
             config_reason = ""
 
+        has_client_validity_failure = any(
+            assertion.get("op") == "expect_html5_invalid"
+            for assertion in sanitized_assertions
+        )
+        if has_client_validity_failure or (
+            _submits_unconstrained_form(
+                normalized_actions,
+                sanitized_assertions,
+                catalog,
+                form_map,
+            )
+            and not has_configured_outcome
+        ):
+            normalized_actions, sanitized_assertions = _strip_form_submissions(
+                normalized_actions,
+                sanitized_assertions,
+                catalog,
+                form_map,
+            )
+            if not has_client_validity_failure:
+                requires_config = True
+                config_reason = (
+                    "Post-submit destination or server response must be configured explicitly."
+                )
+
         if not requires_config and not sanitized_assertions:
             reject("action_only_scenario")
             continue
@@ -1413,6 +1438,35 @@ def _is_form_submit_button(element: dict[str, Any], form_indexes: set[int]) -> b
         and element.get("form_index") is not None
         and element.get("form_index") in form_indexes
     )
+
+
+def _strip_form_submissions(
+    actions: list[dict[str, Any]],
+    assertions: list[dict[str, Any]],
+    catalog: dict[str, dict[str, Any]],
+    form_map: dict[int, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    form_indexes = set(form_map)
+    kept_actions: list[dict[str, Any]] = []
+    index_map: dict[int, int] = {}
+    for old_index, action in enumerate(actions, start=1):
+        element = catalog.get(action.get("element_id") or "", {})
+        if action.get("op") == "click" and _is_form_submit_button(element, form_indexes):
+            continue
+        kept_actions.append(action)
+        index_map[old_index] = len(kept_actions)
+
+    kept_assertions: list[dict[str, Any]] = []
+    for assertion in assertions:
+        updated = dict(assertion)
+        old_index = updated.get("after_action_index")
+        if isinstance(old_index, int) and not isinstance(old_index, bool):
+            updated["after_action_index"] = index_map.get(
+                old_index,
+                max(1, len(kept_actions)),
+            )
+        kept_assertions.append(updated)
+    return kept_actions, kept_assertions
 
 
 def _same_origin_form(form: dict[str, Any], page_url: str) -> bool:
@@ -2282,6 +2336,7 @@ def deterministic_tests(
     if "negative" in allowed:
         for form in forms:
             submit_id = _safe_submit_id(form, catalog, page_url)
+            client_submit_id = ""
             novalidate = bool(form.get("novalidate"))
             form_fields = form.get("inputs") or []
 
@@ -2310,8 +2365,8 @@ def deterministic_tests(
                                         "value": _synthetic_valid_value(other),
                                     }
                                 )
-                        if submit_id:
-                            neg_actions.append({"op": "click", "element_id": submit_id})
+                        if client_submit_id:
+                            neg_actions.append({"op": "click", "element_id": client_submit_id})
                         add_candidate(
                             _finalize_test_record(
                                 test_id=f"TC-{counter:03d}",
@@ -2349,8 +2404,8 @@ def deterministic_tests(
                                     ),
                                     {"op": "uncheck", "element_id": eid},
                                     *(
-                                        [{"op": "click", "element_id": submit_id}]
-                                        if submit_id
+                                        [{"op": "click", "element_id": client_submit_id}]
+                                        if client_submit_id
                                         else []
                                     ),
                                 ],
@@ -2381,8 +2436,8 @@ def deterministic_tests(
                                         {"op": "goto", "url": page_url},
                                         {"op": "select_option", "element_id": eid, "value": ""},
                                         *(
-                                            [{"op": "click", "element_id": submit_id}]
-                                            if submit_id
+                                            [{"op": "click", "element_id": client_submit_id}]
+                                            if client_submit_id
                                             else []
                                         ),
                                     ],
@@ -2410,8 +2465,8 @@ def deterministic_tests(
                             neg_actions.append({"op": "fill", "element_id": oid, "value": "not-an-email"})
                         elif other.get("required") and other.get("role") in {"textbox", "password", "email"}:
                             neg_actions.append({"op": "fill", "element_id": oid, "value": _synthetic_valid_value(other)})
-                    if submit_id:
-                        neg_actions.append({"op": "click", "element_id": submit_id})
+                    if client_submit_id:
+                        neg_actions.append({"op": "click", "element_id": client_submit_id})
                     add_candidate(
                         _finalize_test_record(
                             test_id=f"TC-{counter:03d}",
@@ -2443,8 +2498,8 @@ def deterministic_tests(
                             {"op": "goto", "url": page_url},
                             {"op": "fill", "element_id": eid, "value": bad_val},
                         ]
-                        if submit_id:
-                            neg_actions.append({"op": "click", "element_id": submit_id})
+                        if client_submit_id:
+                            neg_actions.append({"op": "click", "element_id": client_submit_id})
                         add_candidate(
                             _finalize_test_record(
                                 test_id=f"TC-{counter:03d}",
@@ -4548,6 +4603,9 @@ def _derive_steps(
         elif op == "click":
             steps.append(f"Click {name} ({eid}).")
 
+    if requires_configuration and not any(action.get("op") == "click" for action in actions):
+        steps.append(f"Manual configuration required before submission: {configuration_reason}")
+
     return steps
 
 
@@ -5004,9 +5062,6 @@ def _render_test_body(test: dict[str, Any], catalog: dict[str, dict[str, Any]]) 
         ),
         None,
     )
-    if skip_before_submit and submit_action_index is None:
-        raise ValueError("Configuration-required scenarios must include a form submission.")
-
     env_vars = _required_env_vars(actions)
     for var_name in env_vars:
         lines.append(f"    {var_name.lower()} = os.environ.get({_py_str(var_name)})")
@@ -5073,6 +5128,11 @@ def _render_test_body(test: dict[str, Any], catalog: dict[str, dict[str, Any]]) 
             )
         elif op == "click":
             _append_formatted_statement(lines, f"{loc_expr}.click()")
+
+    if skip_before_submit:
+        reason = test.get("configuration_reason") or "Expected server outcome requires configuration."
+        _append_formatted_statement(lines, f"pytest.skip({_py_str(reason)})")
+        return lines
 
     if not requires_config and not assertions:
         return ["    pytest.skip('Executable test requires at least one verified assertion.')"]

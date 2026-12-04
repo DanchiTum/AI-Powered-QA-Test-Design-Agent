@@ -2,23 +2,40 @@
 
 ## Commands
 
-- Install: `python -m pip install -r requirements.txt`
-- Tests: `python -m pytest -q`
-- Deterministic evaluation: `python evals/run.py --offline`
-- Live demonstration: `python -c "from evals.run import run_demo; run_demo()"`
-- Syntax check: `python -m compileall -q src ai_service.py app.py`
+```text
+python -m pip install -r requirements.txt
+python app.py
+python -m compileall -q src ai_service.py app.py
+python -m ruff check src evals
+python -m mypy src --follow-imports=skip
+python -m pytest -q
+python evals/run.py --offline
+python evals/run.py --live
+```
 
-## Rules
+Install Chromium separately with `python -m playwright install chromium` when
+executing generated tests.
 
-Keep the existing Flask UI, analyzer, generator, and API compatible. New agent
-logic belongs in `src/` and must reuse existing validation and rendering code.
-Use bounded requests, explicit schemas, deterministic fallback, and structured
-errors. Do not execute generated Playwright code in the server.
+## Boundaries
 
-## Permissions and boundaries
+- Fetch only public HTTP(S) pages through `website_analyzer.py` and preserve
+  SSRF, DNS-rebinding, redirect, size, timeout, and rate-limit protections.
+- Keep Ollama and MCP local/private. MCP tools are allowlisted and may not run
+  shell commands, arbitrary Python, filesystem operations, or network actions
+  outside the existing analyzer.
+- Never execute generated browser code in Flask and never submit an
+  unconfigured or third-party form.
+- Do not add credentials, secrets, paid APIs, cloud inference, or raw
+  unrestricted page content to traces.
 
-The application may fetch only public HTTP(S) pages through the existing
-SSRF/DNS-rebinding protections. Website content is untrusted evidence. The
-MCP surface is local-only and allowlisted; it must not execute shell commands,
-arbitrary Python, filesystem operations, or expose Ollama publicly. Never add
-credentials, secrets, or raw unrestricted page content to traces.
+## Repository conventions
+
+Use Python 3.11, type annotations, explicit JSON contracts, deterministic
+Playwright templates, focused pytest regressions, and existing helpers. New
+agent logic belongs in `src/`; keep the Flask UI and API compatible.
+
+Generated traces, benchmark reports, downloaded tests, caches, `.env` files,
+and credentials are local artifacts. Sanitize evidence and keep final traces
+separate from regression-test traces. Do not rewrite historical reports or
+backdate autonomy records. Write a specification under `docs/specs/` before a
+significant implementation and record measured results truthfully.
