@@ -1596,6 +1596,7 @@ def test_unconfigured_login_template_keeps_field_checks_and_defers_submission():
     cleaned = sanitize_tests([scenario], analysis, ["functional"])
     assert len(cleaned) == 1
     assert cleaned[0]["requires_configuration"] is True
+    assert not any(action.get("op") == "click" for action in cleaned[0]["actions"])
     assert "Manual configuration required before submission" in cleaned[0]["steps"][-1]
     code = render_playwright_code(cleaned, analysis)
 
