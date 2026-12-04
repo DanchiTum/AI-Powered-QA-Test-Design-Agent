@@ -1,13 +1,14 @@
-import os
-
 import pytest
 
 import app as app_module
 from app import app
 
-os.environ.setdefault("QA_MCP_TRANSPORT", "inprocess")
-os.environ.setdefault("QA_REQUIRE_NATIVE_TOOL_CALL", "0")
-os.environ.setdefault("QA_TRACE_DIR", "docs/traces/test-runtime")
+@pytest.fixture(autouse=True)
+def isolate_generation_environment(monkeypatch):
+    """Keep local .env settings from changing ordinary test behavior."""
+    monkeypatch.setenv("QA_MCP_TRANSPORT", "inprocess")
+    monkeypatch.setenv("QA_REQUIRE_NATIVE_TOOL_CALL", "0")
+    monkeypatch.setenv("QA_TRACE_DIR", "docs/traces/test-runtime")
 
 
 @pytest.fixture

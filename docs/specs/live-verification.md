@@ -35,12 +35,31 @@ fabricating or accepting a tool call.
 
 The reliability defect was in the agent loop. When the first native request
 returned reasoning text without `message.tool_calls`, the next loop iteration
-entered structured generation with tools disabled. The native request now permits Qwen's bounded reasoning budget (512 tokens by
-default, capped at 768) and asks for exactly one call. The loop also permits one
-bounded native-only retry within the existing step, token, and deadline budgets;
+entered structured generation with tools disabled. The native request now permits
+Qwen's bounded reasoning budget (512 tokens by default, capped at 768) and asks
+for exactly one call. The loop also permits one bounded native-only retry within
+the existing step, token, and deadline budgets;
 if the retry also lacks a native call, it stops with
 `native_tool_call_missing`. No tool call is inferred from prose or truncated
 content.
+
+## Oracle CPU pipeline optimization
+
+The overall deadline now starts before the initial MCP evidence call and is
+passed as remaining time to every Ollama and MCP operation. A successful native
+call is recorded in the shared budget immediately, so a later structured
+generation timeout retains its tool-call and token diagnostics. Final
+structured generation uses `QA_AGENT_FINAL_OUTPUT_TOKENS` (default `384`)
+separately from the native `QA_AGENT_OUTPUT_TOKENS` budget.
+
+Final requests use only compact evidence from the real MCP result: assistant
+reasoning is removed, MCP metadata is removed, and the page catalog is not
+duplicated in the user prompt. Semantic repair reuses the successful native
+tool context instead of calling `analyze_page` again. A local stdio run on
+2026-12-04 measured 43.21 seconds total, 501 final-request input tokens and
+300 final-request output tokens; the native call contributed 198 input and 509
+output tokens. The model produced invalid scenarios for that fixture, so the
+pipeline correctly used rule-based fallback.
 
 ## Non-goals
 

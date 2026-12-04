@@ -1,4 +1,5 @@
 import ast
+import time
 from unittest.mock import Mock, patch
 
 import ai_service
@@ -106,6 +107,82 @@ def test_native_tool_request_allows_qwen_reasoning_before_one_tool_call():
     assert len(result["tool_calls"]) == 1
 
 
+def test_timeout_preserves_native_tool_usage_and_calls():
+    analysis = parse_html(SAMPLE_HTML, "https://example.com/login")
+    native = {
+        "_model": "qwen3:4b",
+        "_message": {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "function": {
+                        "name": "analyze_page",
+                        "arguments": {"analysis": analysis},
+                    },
+                }
+            ],
+        },
+        "_usage": {"input": 3, "output": 5},
+        "_diagnostics": {
+            "completion_reason": "stop",
+            "request_duration_seconds": 1.0,
+        },
+        "tool_calls": [
+            {
+                "id": "call-1",
+                "name": "analyze_page",
+                "arguments": {"analysis": analysis},
+            }
+        ],
+    }
+    budget = {
+        "started": time.monotonic(),
+        "steps": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+    }
+    with (
+        patch.dict("os.environ", {"QA_REQUIRE_NATIVE_TOOL_CALL": "1"}),
+        patch("ai_service._native_tool_request", return_value=native),
+        patch(
+            "ai_service._chat",
+            side_effect=ai_service.AIServiceError(
+                "final timed out",
+                "ai_timeout",
+            ),
+        ),
+    ):
+        try:
+            ai_service._chat_with_tools(
+                analysis,
+                ["functional"],
+                desired_count=1,
+                covered_tests=[],
+                depth="quick",
+                ollama_url="http://127.0.0.1:11434",
+                model="qwen3:4b",
+                timeout=10,
+                batch_index=1,
+                feedback=[],
+                repair=False,
+                test_requirements="",
+                mcp_client=MCPClient(),
+                run_id="test-run",
+                budget_state=budget,
+                deadline=time.monotonic() + 10,
+            )
+        except ai_service.AIServiceError as exc:
+            assert exc.code == "ai_timeout"
+            assert exc.details["input_tokens"] == 3
+            assert exc.details["output_tokens"] == 5
+            assert exc.details["budget"]["input_tokens"] == 3
+            assert exc.details["budget"]["output_tokens"] == 5
+            assert exc.details["tool_calls"][0]["name"] == "analyze_page"
+        else:
+            raise AssertionError("Expected final generation timeout")
+
+
 def test_tool_failure_is_structured_and_allowlisted():
     result = dispatch_tool("run_shell", {}, lambda name, args: {})
     assert result == {
@@ -192,6 +269,45 @@ def test_agent_loop_stops_at_step_limit():
     )
     assert result is None
     assert diagnostics.stop_reason == "step_limit"
+
+
+def test_agent_loop_does_not_start_next_model_call_after_slow_first_call():
+    calls = []
+    elapsed = [0.0]
+
+    def clock():
+        return elapsed[0]
+
+    def model(messages, output_limit):
+        calls.append(elapsed[0])
+        elapsed[0] += 6.0
+        return {
+            "message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "slow-call",
+                        "function": {
+                            "name": "analyze_page",
+                            "arguments": {"analysis": {}},
+                        },
+                    }
+                ],
+            },
+            "input_tokens": 2,
+            "output_tokens": 2,
+        }
+
+    result, diagnostics = run_agent_loop(
+        model,
+        initial_messages=[],
+        mcp_client=MCPClient(),
+        limits=AgentLimits(timeout_seconds=5, total_token_budget=100),
+        clock=clock,
+    )
+    assert result is None
+    assert diagnostics.stop_reason == "time_limit"
+    assert calls == [0.0]
 
 
 def test_agent_loop_retries_missing_native_tool_call_without_structured_transition():

@@ -12,6 +12,7 @@ from src.models import AgentDiagnostics, AgentLimits
 from src.structured import parse_tool_calls, validate_final_scenarios
 
 ModelCall = Callable[[list[dict[str, Any]], int], dict[str, Any]]
+ToolCall = Callable[[str, Any], dict[str, Any]]
 
 
 def run_agent_loop(
@@ -21,11 +22,13 @@ def run_agent_loop(
     mcp_client: MCPClient | MCPProtocolClient,
     limits: AgentLimits | None = None,
     clock: Callable[[], float] = time.monotonic,
+    tool_call: ToolCall | None = None,
 ) -> tuple[dict[str, Any] | None, AgentDiagnostics]:
     limits = limits or AgentLimits()
     diagnostics = AgentDiagnostics()
     messages = list(initial_messages)
     started = clock()
+    dispatch_tool = tool_call or mcp_client.call_tool
 
     for step in range(1, limits.max_steps + 1):
         if clock() - started >= limits.timeout_seconds:
@@ -52,7 +55,7 @@ def run_agent_loop(
             assistant_message = response.get("message") or response
             messages.append(assistant_message)
             for call in calls:
-                result = mcp_client.call_tool(call["name"], call["arguments"])
+                result = dispatch_tool(call["name"], call["arguments"])
                 diagnostics.tool_calls.append(
                     {
                         "name": call["name"],
