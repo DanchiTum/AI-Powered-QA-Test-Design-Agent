@@ -24,7 +24,7 @@ and adding offline/live benchmark modes.
 ## Native tool-call reliability finding
 
 The successful local trace and the failing production request used the same
-Qwen3:4b model and native `/api/chat` shape: `think: false`, temperature `0`,
+Qwen3:4b Thinking model and native `/api/chat` shape: `think: false`, temperature `0`,
 and `num_ctx: 1024`. The failing request capped `num_predict` at 256, which
 ended during reasoning with no `message.tool_calls`. A measured local probe
 with the same model and `num_predict: 512` returned one genuine native call
@@ -60,6 +60,16 @@ tool context instead of calling `analyze_page` again. A local stdio run on
 300 final-request output tokens; the native call contributed 198 input and 509
 output tokens. The model produced invalid scenarios for that fixture, so the
 pipeline correctly used rule-based fallback.
+
+## Verified primary production model
+
+The primary production profile is `qwen3:4b-instruct`, model ID
+`0edcdef34593`; the prior `qwen3:4b` Thinking profile, ID `359d7dd4bcda`, is
+experimental. A single Oracle ARM64 run at revision `365b04b` completed in
+90.30 seconds with two agent steps, successful MCP stdio analysis and
+validation, 536 input tokens, 91 output tokens, one accepted AI scenario, no
+rejections, three deterministic scenarios, and four total tests. These figures
+are measured evidence for that run only.
 
 ## Non-goals
 

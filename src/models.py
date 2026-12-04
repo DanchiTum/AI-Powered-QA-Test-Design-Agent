@@ -11,14 +11,28 @@ class ModelProfile:
     name: str
     model: str
     endpoint: str
+    model_id: str = ""
     provider: str = "local"
 
 
 LOCAL_PROFILE = ModelProfile(
     name="local-qwen",
+    model="qwen3:4b-instruct",
+    endpoint="http://127.0.0.1:11434",
+    model_id="0edcdef34593",
+)
+
+EXPERIMENTAL_THINKING_PROFILE = ModelProfile(
+    name="local-qwen-thinking-experimental",
     model="qwen3:4b",
     endpoint="http://127.0.0.1:11434",
+    model_id="359d7dd4bcda",
 )
+
+MODEL_REGISTRY = {
+    LOCAL_PROFILE.name: LOCAL_PROFILE,
+    EXPERIMENTAL_THINKING_PROFILE.name: EXPERIMENTAL_THINKING_PROFILE,
+}
 
 
 @dataclass(frozen=True)

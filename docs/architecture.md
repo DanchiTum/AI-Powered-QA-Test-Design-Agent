@@ -6,7 +6,7 @@ flowchart LR
   API --> SAFE[website_analyzer.py]
   SAFE --> MCP[src/mcp_server.py]
   MCP --> LOOP[src/agent_loop.py]
-  LOOP --> OLLAMA[Local Ollama qwen3:4b]
+  LOOP --> OLLAMA[Local Ollama qwen3:4b-instruct]
   LOOP --> STRUCT[src/structured.py]
   STRUCT --> VALID[Existing sanitize_tests]
   VALID --> RULE[Existing deterministic_tests]
